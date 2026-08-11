@@ -1733,8 +1733,10 @@ def run_all_accounts():
                 'screenshot_mode':   screenshot_mode,
             }
             
-            # 记录各版本大小，便于调试
+            # 记录各版本大小，便于调试（跳过非字符串元数据）
             for key, content in context.items():
+                if not isinstance(content, str):
+                    continue
                 byte_size = len(content.encode('utf-8'))
                 logger.info(f"内容版本 {key}: {byte_size} bytes ({byte_size/1024:.1f} KB)")
             
