@@ -75,6 +75,9 @@ jobs:
           WXPUSHER_TOPIC_IDS: ${{ secrets.WXPUSHER_TOPIC_IDS }}
           DINGTALK_ACCESS_TOKEN: ${{ secrets.DINGTALK_ACCESS_TOKEN }}
           DINGTALK_SECRET: ${{ secrets.DINGTALK_SECRET }}
+          NAPCAT_BASE_URL: ${{ secrets.NAPCAT_BASE_URL }}
+          NAPCAT_TOKEN: ${{ secrets.NAPCAT_TOKEN }}
+          NAPCAT_GROUP_ID: ${{ secrets.NAPCAT_GROUP_ID }}
           SMTP_HOST: ${{ secrets.SMTP_HOST }}
           SMTP_PORT: ${{ secrets.SMTP_PORT }}
           SMTP_USER: ${{ secrets.SMTP_USER }}

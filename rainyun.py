@@ -425,6 +425,79 @@ class EmailProvider(NotificationProvider):
             logging.error(f"Error sending Email notification: {e}")
             return False
 
+class NapCatGroupProvider(NotificationProvider):
+    """NapCat QQ 群聊推送渠道（文字 + 截图）"""
+    MAX_BYTES = 18_000
+    CONTENT_KEYS = ['markdown_full', 'markdown_lite', 'summary_markdown']
+
+    def __init__(self, base_url, token, group_id):
+        self.base_url = (base_url or 'http://127.0.0.1:6300').rstrip('/')
+        self.token = token
+        self.group_id = group_id
+
+    def send(self, title, context):
+        import base64
+        import requests
+
+        content = self.select_content(context)
+        text = f"{title}\n\n{content}"
+        message = [{"type": "text", "data": {"text": text}}]
+
+        screenshot_mode = (context.get('screenshot_mode') or 'none').strip().lower()
+        results = context.get('results') or []
+        if screenshot_mode != 'none':
+            for res in results:
+                if not res:
+                    continue
+                if screenshot_mode == 'failed_only' and res.get('status'):
+                    continue
+                path = res.get('screenshot')
+                if not path or not os.path.exists(path):
+                    if path:
+                        logging.warning(f"NapCat: 截图文件不存在，已跳过: {path}")
+                    continue
+                try:
+                    with open(path, 'rb') as f:
+                        img_b64 = base64.b64encode(f.read()).decode('ascii')
+                    message.append({
+                        "type": "image",
+                        "data": {"file": f"base64://{img_b64}"}
+                    })
+                except Exception as e:
+                    logging.warning(f"NapCat: 读取截图失败，已跳过 {path}: {e}")
+
+        url = f"{self.base_url}/send_group_msg"
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {self.token}",
+        }
+        data = {
+            "group_id": self.group_id,
+            "message": message,
+        }
+        has_image = any(seg.get("type") == "image" for seg in message)
+        timeout = 60 if has_image else 10
+
+        try:
+            logging.info(
+                f"Sending NapCat group notification to {self.group_id}: "
+                f"{title} (text {len(text.encode('utf-8'))} bytes, "
+                f"images {sum(1 for s in message if s.get('type') == 'image')})"
+            )
+            response = requests.post(url, headers=headers, json=data, timeout=timeout)
+            result = response.json()
+            if result.get('status') == 'ok' or result.get('retcode') == 0:
+                logging.info("NapCat group notification sent successfully")
+                return True
+            logging.error(
+                f"NapCat group notification failed: "
+                f"{result.get('message') or result.get('msg') or result}"
+            )
+            return False
+        except Exception as e:
+            logging.error(f"Error sending NapCat group notification: {e}")
+            return False
+
 class NotificationManager:
     """通知管理器"""
     def __init__(self):
@@ -1606,6 +1679,16 @@ def run_all_accounts():
         if dingtalk_token:
             logger.info("Configuring DingTalk provider...")
             notification_manager.add_provider(DingTalkProvider(dingtalk_token, dingtalk_secret))
+
+        # 注册 NapCat QQ 群聊
+        napcat_base = os.getenv("NAPCAT_BASE_URL", "http://127.0.0.1:6300")
+        napcat_token = os.getenv("NAPCAT_TOKEN")
+        napcat_group = os.getenv("NAPCAT_GROUP_ID")
+        if napcat_token and napcat_group:
+            logger.info("Configuring NapCat group provider...")
+            notification_manager.add_provider(
+                NapCatGroupProvider(napcat_base, napcat_token, napcat_group)
+            )
             
         # 注册 Email
         smtp_host = os.getenv("SMTP_HOST")
@@ -1646,6 +1729,8 @@ def run_all_accounts():
                 'markdown_lite':     generate_markdown_report(final_results, compact=True),
                 'summary_html':      generate_summary_report(final_results, fmt='html'),
                 'summary_markdown':  generate_summary_report(final_results, fmt='markdown'),
+                'results':           final_results,
+                'screenshot_mode':   screenshot_mode,
             }
             
             # 记录各版本大小，便于调试

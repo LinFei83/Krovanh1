@@ -40,6 +40,10 @@ services:
       # Push Message (DingTalk)
       - DINGTALK_ACCESS_TOKEN=${DINGTALK_ACCESS_TOKEN}
       - DINGTALK_SECRET=${DINGTALK_SECRET}
+      # Push Message (NapCat QQ 群)
+      - NAPCAT_BASE_URL=${NAPCAT_BASE_URL:-http://127.0.0.1:6300}
+      - NAPCAT_TOKEN=${NAPCAT_TOKEN}
+      - NAPCAT_GROUP_ID=${NAPCAT_GROUP_ID}
       # Push Message (Email)
       - SMTP_HOST=${SMTP_HOST}
       - SMTP_PORT=${SMTP_PORT}
@@ -94,6 +98,10 @@ services:
       # Push Message (DingTalk)
       - DINGTALK_ACCESS_TOKEN=${DINGTALK_ACCESS_TOKEN}
       - DINGTALK_SECRET=${DINGTALK_SECRET}
+      # Push Message (NapCat QQ 群)
+      - NAPCAT_BASE_URL=${NAPCAT_BASE_URL:-http://127.0.0.1:6300}
+      - NAPCAT_TOKEN=${NAPCAT_TOKEN}
+      - NAPCAT_GROUP_ID=${NAPCAT_GROUP_ID}
       # Push Message (Email)
       - SMTP_HOST=${SMTP_HOST}
       - SMTP_PORT=${SMTP_PORT}
