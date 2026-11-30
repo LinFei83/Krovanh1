@@ -2,6 +2,15 @@ name: 雨云测试账号签到
 
 on:
   workflow_dispatch:
+    inputs:
+      test_username:
+        description: '测试账号（留空则使用 Secrets 中的测试账号）'
+        required: false
+        default: ''
+      test_password:
+        description: '测试密码（留空则使用 Secrets 中的测试密码）'
+        required: false
+        default: ''
 
 jobs:
   checkin-test:
@@ -16,7 +25,7 @@ jobs:
       - name: 安装中文字体并设置上海时区
         run: |
           sudo apt-get update
-          sudo apt-get install -y fonts-wqy-zenhei tzdata
+          sudo apt-get install -y fonts-wqy-zenhei tzdata xvfb
           sudo ln -snf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime
           echo Asia/Shanghai | sudo tee /etc/timezone > /dev/null
 
@@ -46,16 +55,19 @@ jobs:
 
       - name: 执行测试签到
         env:
-          RAINYUN_USERNAME: ${{ secrets.RAINYUN_TEST_USERNAME }}
-          RAINYUN_PASSWORD: ${{ secrets.RAINYUN_TEST_PASSWORD }}
+          RAINYUN_USERNAME: ${{ github.event.inputs.test_username || secrets.RAINYUN_TEST_USERNAME }}
+          RAINYUN_PASSWORD: ${{ github.event.inputs.test_password || secrets.RAINYUN_TEST_PASSWORD }}
           RUN_MODE: 'once'
+          CLEAN_BROWSER: 'true'  # 干净浏览器：不注入 stealth/指纹脚本，Xvfb 有头运行
           DEBUG: 'false'
           MAX_DELAY: '1'
           TIMEOUT: '60000'
           CHECKIN_MAX_RETRIES: '3'
+          # 每日奖励选择：points=500 积分（默认），lottery=抽奖券 × 1
+          DAILY_REWARD: ${{ secrets.DAILY_REWARD || 'points' }}
           SCREENSHOT_MODE: 'failed_only'
         run: |
-          python rainyun.py
+          xvfb-run -a -s "-screen 0 1280x1024x24" python rainyun.py
 
       - name: 上传测试日志
         if: always()

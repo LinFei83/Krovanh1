@@ -1,16 +1,16 @@
-# Rainyun-Qiandao-v2.2-docker (Selenium)
+# Rainyun-Qiandao-v3.3 (Selenium)
 
 **🐳 容器化部署，内置定时任务**
 
-**v2.2-docker 版本更新！**
+**v3.3 版本更新！修复 Cap 验证码导致的签到失败（`CLEAN_BROWSER` 干净模式）**
 
 **雨云签到工具 容器化部署后可实现每日自动签到~**
 
 众所周知，雨云为了防止白嫖加入了TCaptcha验证码，但主包对JS逆向一窍不通，纯请求的方法便走不通了。
 
-因此只能曲线救国，使用 **Selenium+ddddocr** 来模拟真人操作。
+因此只能曲线救国，使用 **Selenium+OpenCV** 来模拟真人操作。
 
-经不严谨测试，目前的方案验证码识别率高达**48.3%**，不过多次重试最终也能通过验证，那么目的达成！
+经不严谨测试，目前的方案验证码识别率高达**~~48.3%~~ 99%**~~，不过多次重试最终也能通过验证，那么目的达成~~！
 
 **本分支特色功能：**
 
@@ -21,10 +21,19 @@
 5. ✅ 多通道通知 —— 支持 PushPlus、WXPusher、钉钉、邮件等多种通知方式
 6. ✅ 代理 IP 池 —— 支持配置 HTTP 代理，防止因 IP 封锁导致的签到失败
 7. ✅ 智能截图 —— 签到成功/失败自动截图并压缩上传，不仅有图有真相，还节省流量
+8. ✅ 拦截自动代理 —— 动态探测 `app.rainyun.com` 可达性，被拦截时自动抓取国内免费代理绕过（无需手动配置，直连可达时优先直连，覆盖海外 Actions、海外/国内 VPS、Docker 等所有环境）
+9. ✅ 签到状态校验 —— 点击领取奖励后轮询检查按钮是否变为"已完成"，检测验证码加载框（三个点）防止网络慢导致误判
 
 ## 食用方法
 
+> [!NOTE]
+> **GitHub Actions 配置教程**：[https://www.leapya.com/article/2](https://www.leapya.com/article/2) —— Fork 后配置 Secrets 即可每日自动签到，无需服务器。
+>
+> 下方文档主要针对 Docker / 宝塔面板等自建部署方式。
+> 青龙面板部署方式独立于下方步骤，请见 [青龙面板部署教程](https://www.leapya.com/article/22)。
+
 ### 1.拉取项目
+
 ```bash
 git clone --depth 1 https://github.com/LeapYa/Rainyun-Qiandao.git
 cd Rainyun-Qiandao
@@ -35,11 +44,13 @@ cd Rainyun-Qiandao
 复制 `.env.example` 为 `.env` 文件，并填入你的账号信息：
 
 Windows (PowerShell):
+
 ```powershell
 copy .env.example .env
 ```
 
 Linux/Mac:
+
 ```bash
 cp .env.example .env
 ```
@@ -51,55 +62,59 @@ cp .env.example .env
 
 #### 🔐 雨云登录凭据（必填）
 
-| 变量名 | 说明 | 示例 |
-|--------|------|------|
-| `RAINYUN_USERNAME` | 雨云账号，多账号用 `\|` 分隔 | `user1@qq.com\|user2@163.com` |
-| `RAINYUN_PASSWORD` | 对应密码，多账号用 `\|` 分隔 | `pass1\|pass2` |
+| 变量名               | 说明                         | 示例                           |
+| -------------------- | ---------------------------- | ------------------------------ |
+| `RAINYUN_USERNAME` | 雨云账号，多账号用`\|` 分隔 | `user1@qq.com\|user2@163.com` |
+| `RAINYUN_PASSWORD` | 对应密码，多账号用`\|` 分隔 | `pass1\|pass2`                |
 
 #### 📢 通知渠道配置（可选，至少配一个才能收到推送）
 
-| 变量名 | 说明 | 备注 |
-|--------|------|------|
-| `PUSHPLUS_TOKEN` | [PushPlus](http://www.pushplus.plus/) Token | 实名用户 2 万字 / 会员 10 万字 |
-| `WXPUSHER_APP_TOKEN` | [WXPusher](http://wxpusher.zjiecode.com/admin/) App Token | 限制 4 万字 |
-| `WXPUSHER_UIDS` | WXPusher 接收者 UID，多个用 `,` 分隔 | 个人标识 |
-| `WXPUSHER_TOPIC_IDS` | WXPusher 主题 ID，多个用 `,` 分隔 | 群发标识 |
-| `DINGTALK_ACCESS_TOKEN` | 钉钉机器人 Access Token | 限制约 2 万字 |
-| `DINGTALK_SECRET` | 钉钉机器人加签密钥 | 可选 |
-| `SMTP_HOST` | SMTP 服务器地址 | 如 `smtp.qq.com` |
-| `SMTP_PORT` | SMTP 端口 | `465`(SSL) 或 `587`(TLS) |
-| `SMTP_USER` | SMTP 登录用户名 | |
-| `SMTP_PASS` | SMTP 授权码 | 不是登录密码 |
-| `SMTP_TO` | 收件人邮箱 | 不填则默认发给第一个签到账号 |
+| 变量名                    | 说明                                                     | 备注                           |
+| ------------------------- | -------------------------------------------------------- | ------------------------------ |
+| `PUSHPLUS_TOKEN`        | [PushPlus](http://www.pushplus.plus/) Token               | 实名用户 2 万字 / 会员 10 万字 |
+| `WXPUSHER_APP_TOKEN`    | [WXPusher](http://wxpusher.zjiecode.com/admin/) App Token | 限制 4 万字                    |
+| `WXPUSHER_UIDS`         | WXPusher 接收者 UID，多个用`,` 分隔                    | 个人标识                       |
+| `WXPUSHER_TOPIC_IDS`    | WXPusher 主题 ID，多个用`,` 分隔                       | 群发标识                       |
+| `DINGTALK_ACCESS_TOKEN` | 钉钉机器人 Access Token                                  | 限制约 2 万字                  |
+| `DINGTALK_SECRET`       | 钉钉机器人加签密钥                                       | 可选                           |
+| `SMTP_HOST`             | SMTP 服务器地址                                          | 如`smtp.qq.com`              |
+| `SMTP_PORT`             | SMTP 端口                                                | `465`(SSL) 或 `587`(TLS)   |
+| `SMTP_USER`             | SMTP 登录用户名                                          |                                |
+| `SMTP_PASS`             | SMTP 授权码                                              | 不是登录密码                   |
+| `SMTP_TO`               | 收件人邮箱                                               | 不填则默认发给第一个签到账号   |
 
 > **关于推送内容超长**：当推送内容超过渠道字符限制时，程序会自动降级：完整报告 → 无截图报告 → 精简摘要，**无需手动处理**。PushPlus 还会先按 10 万字（会员）尝试，失败后自动降级到 2 万字（实名）重试。
 
 #### ⚙️ 运行参数（可选）
 
-| 变量名 | 说明 | 默认值 |
-|--------|------|--------|
-| `SCHEDULE_TIME` | 定时执行时间（仅 schedule 模式） | `08:00` |
-| `DEBUG` | 开启调试日志 | `false` |
-| `MAX_DELAY` | 多账号错峰启动最大随机延时（秒） | `15` |
-| `MAX_WORKERS` | 最大并发线程数 | `3` |
-| `TIMEOUT` | 请求超时时间（毫秒） | `30000` |
-| `CHECKIN_MAX_RETRIES` | 签到失败最大重试次数 | `2` |
+| 变量名                  | 说明                             | 默认值    |
+| ----------------------- | -------------------------------- | --------- |
+| `SCHEDULE_TIME`       | 定时执行时间（仅 schedule 模式） | `08:00` |
+| `DEBUG`               | 开启调试日志                     | `false` |
+| `MAX_DELAY`           | 多账号错峰启动最大随机延时（秒） | `15`    |
+| `MAX_WORKERS`         | 最大并发线程数（内存小的 VPS 建议 `1`；Docker compose 默认 `1`） | `3`     |
+| `TIMEOUT`             | 请求超时时间（毫秒）             | `30000` |
+| `CHECKIN_MAX_RETRIES` | 签到失败最大重试次数             | `2`     |
+| `DAILY_REWARD`        | 每日奖励自动选择：`points`=500 积分（默认）/ `lottery`=抽奖券 × 1 | `points` |
+| `CLEAN_BROWSER`       | 干净浏览器（默认开启）：跳过 stealth/指纹脚本，用页面自己的 Cap widget 验证；仅调试旧模式时设 `false`。无桌面 Linux 仍需 `xvfb-run` | `true` |
+
+> **内存建议**：单账号 1 GB 起步（`MAX_WORKERS=1` + swap），Docker/青龙建议 2 GB；多账号并发建议 2 GB 以上。Xvfb 本身只占几十 MB，主要占用是 Chrome。
 
 #### 🌐 代理 IP（可选）
 
-| 变量名 | 说明 | 默认值 |
-|--------|------|--------|
+| 变量名            | 说明             | 默认值           |
+| ----------------- | ---------------- | ---------------- |
 | `PROXY_API_URL` | 代理 IP 接口地址 | 不填则不使用代理 |
 
 #### 📸 截图与压缩（可选）
 
-| 变量名 | 说明 | 默认值 |
-|--------|------|--------|
+| 变量名              | 说明                                                                  | 默认值          |
+| ------------------- | --------------------------------------------------------------------- | --------------- |
 | `SCREENSHOT_MODE` | 截图嵌入策略：`all` 全部 / `failed_only` 仅失败 / `none` 无截图 | `failed_only` |
-| `TINYPNG_API_KEY` | [TinyPNG](https://tinypng.com/developers) API Key（每月免费 500 次） | 不填则本地压缩 |
+| `SCREENSHOT_QUALITY` | 截图 JPEG 质量上限（10-100），实际只会更低：逐档下调取画质仍达标的最低档，设得很低时等同固定质量 | `35` |
+| `TINYPNG_API_KEY` | [TinyPNG](https://tinypng.com/developers) API Key（每月免费 500 次）   | 不填则本地压缩  |
 
 </details>
-
 
 ### 3. 启动服务（选择一种模式）
 
@@ -132,8 +147,6 @@ sudo docker compose --profile once up rainyun-once
 sudo docker compose --profile once up -d rainyun-once
 ```
 
-
-
 #### 模式三：在宝塔面板 (BT Panel) / Linux 虚拟主机运行
 
 适用于不方便使用 Docker，希望直接在 Linux 服务器（如宝塔面板环境）上运行本工具的用户，如果需要再虚拟主机上运行，请确保您的虚拟主机支持 Python 3.8+ 和 Chromium 浏览器，或者购买和使用**特殊虚拟主机**（任意使用所有函数/完全ROOT权限的虚拟主机）。
@@ -143,10 +156,11 @@ sudo docker compose --profile once up -d rainyun-once
 ##### (1) 环境准备
 
 确保您的服务器安装了 **Python 3.8+**。如果是宝塔面板：
-1.  在“软件商店”搜索并安装 **“Python管理器”**。
-2.  在 Python管理器 中安装 Python 3.9 或更高版本。
 
-##### (2) 安装 Chromium 浏览器 
+1. 在“软件商店”搜索并安装 **“Python管理器”**。
+2. 在 Python管理器 中安装 Python 3.9 或更高版本。
+
+##### (2) 安装 Chromium 浏览器
 
 如果您拥有 root 权限或特殊虚拟主机，请务必执行此步骤以安装系统级依赖和浏览器。
 (如果无法安装Chromium，只能尝试跳过此步直接运行，但极大率会因为缺失系统库而报错)
@@ -182,10 +196,10 @@ pip install -r requirements.txt
 
 **在宝塔面板中添加计划任务：**
 
--   **任务类型**：Shell 脚本
--   **任务名称**：雨云每日签到
--   **执行周期**：每天 08:00 (或其他您想要的时间)
--   **脚本内容**：
+- **任务类型**：Shell 脚本
+- **任务名称**：雨云每日签到
+- **执行周期**：每天 08:00 (或其他您想要的时间)
+- **脚本内容**：
 
 ```bash
 # 请修改为实际的Rainyun-Qiandao项目所在路径
@@ -193,6 +207,23 @@ bash /www/wwwroot/Rainyun-Qiandao/script/run_bt.sh
 ```
 
 ## 代理IP配置（可选）
+
+项目支持两种代理方式：**拦截自动代理**（免配置）和 **自建代理接口**（可选）。
+
+### 拦截自动代理（免配置）
+
+雨云会动态拦截部分 IP（覆盖海外数据中心、部分国内云服务器等），表现为 `ERR_CONNECTION_REFUSED`。
+
+脚本会动态探测 `app.rainyun.com` 可达性，被拦截时自动抓取国内免费代理绕过：
+
+- 内置 5 个国内免费代理源（89IP、快代理、齐云IP、开心代理、ProxyScrape）并发抓取，无第三方依赖，无需从 GitHub 安装额外库（代理源选取参考了 [freeproxy](https://github.com/CharlesPikachu/freeproxy)，感谢原作者开源）
+- 以 `app.rainyun.com` 为探针并发验证（状态 200 且响应 ≤3s），找到可用代理即停，确保代理能真正连上雨云
+- 每个账号每次签到独立获取代理，失败自动重试
+- **无需任何配置**，直连可达时优先直连，被拦截时自动启用代理
+
+> 本地运行（国内网络）不受影响，直连即可。
+
+### 自建代理接口（可选）
 
 如果需要每个账号使用不同的代理IP，可以配置 `PROXY_API_URL` 环境变量。
 
@@ -234,56 +265,174 @@ http://192.168.1.1:8080
 2. 获取代理后会自动验证连通性
 3. 如果代理获取失败或验证不通过，会使用本地IP继续签到（降级策略）
 
-
 ## 其他注意事项
 
-### 1. 账号安全
+### 账号安全
 
-- 请不要将账号密码硬编码在脚本中，而是通过环境变量传递。
+- **请不要将账号密码硬编码在脚本中，而是通过环境变量传递**。
 - 建议使用单独的账号进行签到，避免因为主账号异常而导致的影响。
-
-### 2. 找不到元素或等待超时，报错 `NoSuchElementException`/`TimeoutException`
-
-#### 网页加载缓慢，尝试延长超时等待时间或更换连接性更好的国内主机。
 
 ## 更新日志
 
-### 2026-01-29
-- 修复因前端弹窗导致的签到失败问题，优化自动化交互逻辑。
-- 增强安全性与易用性，支持通过 `.env` 配置账号密码及运行参数，并完善文档说明。
+### 2026-11-27 (v3.3)
 
-### 2026-01-30
-- 增加通知功能，支持PushPlus、WXPusher、钉钉、邮件通知。
+- 2026-11-27 起，雨云签到验证码切换为 Cap。Cap 的 instrumentation 会检测 Selenium 的 `cdc_` 标记、`navigator.webdriver` 与 stealth/指纹篡改，新增 `CLEAN_BROWSER`：关闭 automation 开关、跳过 stealth/指纹脚本、使用 Chrome 原生 UA、Xvfb 有头运行、清理 `cdc_` 标记
+- GitHub Actions 与 Docker 默认启用 `CLEAN_BROWSER`：Actions 通过 `xvfb-run` 提供有头环境，Docker 使用基础镜像自带的 Xvfb（`DISPLAY=:99`）
+- `CLEAN_BROWSER` 现已默认开启，无需设置；旧模式（headless + stealth + 指纹）无法通过 Cap，该变量降级为调试逃生口，仅对比测试时设 `false`
+- 感谢 @3259006402 在 [PR #4](https://github.com/LeapYa/Rainyun-Qiandao/pull/4) 贡献每日签到奖励选择功能
+- 新增 `DAILY_REWARD` 环境变量：每日签到奖励可选 `points`（500 积分，默认）或 `lottery`（抽奖券 × 1），不配置时行为与之前完全一致
+- 签到弹窗奖励按钮改为按文案匹配选择，命中不到配置的文案时回退到第一个按钮并告警，避免前端再改文案就整段漏签
+- 支持别名（integral / 积分 / 500积分 / ticket / 抽奖券 / 抽奖），大小写、空格、下划线不影响解析
+- 采纳 Copilot 审查建议：匹配前先等待奖励按钮可见，选中后确认按钮可点击再返回，避免弹窗未就绪时误判文案不匹配或点击失败
+- 修复签到结果误报：60 秒轮询结束时若验证码未触发且未见“已领取/已完成”，改判失败走重试，不再误报成功
+- 修复发布版本时重复触发签到：`daily-checkin.yml` 的 push 触发限定 `main` 分支（推 tag 不再触发），并加 `concurrency` 互斥，避免两个运行同时对同一账号签到、验证码挑战互相顶掉（11-28 00:08 误报成功的根因）
 
-### 2026-01-31
-- 根据账号随机浏览器指纹，增加反爬虫机制。
-- 增加Cookie持久化功能，避免重复登录。
-- 无图模式，减少资源占用。
-- 新增代理IP支持，每个账号可独立使用不同代理IP。
+### 2026-11-26 (v3.2)
 
-### 2026-02-03
-- 优化点击逻辑，避免重复签到时报错显示异常
-- 支持截图发送到通知功能中
-- 压缩图片，减少通知大小
+- 感谢 @zizaiweiwo 在 [issue #3](https://github.com/LeapYa/Rainyun-Qiandao/issues/3) 反馈页面改动并指出新按钮结构，本次修复据此定位
+- 修复雨云积分任务改版导致的签到失败：每日签到由 `<a>领取奖励</a>` 改为 `button.daily-check-in-task`（文字“去签到 / 已完成”），点击后需在弹窗内再点“500 积分”才触发验证码。新版按“点任务按钮 → 点弹窗奖励 → 识别验证码 → 等待已领取”执行，旧结构继续兼容，页面灰度期间不漏签
+- 修复改版后积分节点读取失败被误判为签到失败：积分读不到时记 0 并继续，签到结果以按钮/弹窗状态为准
+- 验证码轮询不再只依赖旧版 `div#t_verify` 加载框，改为检测实际可见的验证码 iframe，兼容慢网络下弹窗迟到
+
+<details>
+<summary>📜 历史更新日志（v3.1 及更早，点击展开）</summary>
+
+### 2026-09-24 (v3.1)
+
+- 新增仓库保活机制：GitHub 规定公开仓库 60 天无 commit 推送会自动禁用 scheduled workflow（每日签到运行不算仓库活动，照样被掐）。`daily-checkin.yml` 新增保活步骤，每次运行时检测最后一次提交距今天数，≥45 天（留 15 天缓冲）时自动推送一个轻量 keepalive 提交（写 `.github/keepalive.txt` 时间戳，带 `[skip ci]` 不触发递归），<45 天则跳过。该步骤 `if: always()`，签到失败也会执行；workflow 新增 `permissions: contents: write` 授权推送
+- 新增 Fork 自动同步上游：`sync-upstream.yml` 每天北京时间 6:30（签到前 15 分钟）检查上游，有新提交自动合并推送到 Fork 的 main；冲突时优先保留本地修改，其余上游变更照常合入；在上游仓库自身自动跳过。此后 Fork 用户无需再手动 Sync fork
+- 修正脚本启动横幅版本号：2.3 → 3.1（v3.0 发布时漏改）
+
+### 2026-09-01 (v3.0)
+
+- 验证码识别切换为纯算法方案（ICR）：黑色区域阈值分割 + 多角度模板匹配 + 贪心冲突消解，一次识别全部目标，替代 ddddocr；`requirements.txt` 移除 ddddocr，解除 Python <3.13 上限与 onnxruntime 的 glibc 强绑定（Alpine 下可用 apk 安装 opencv/numpy 运行）
+- 修复 Actions 偶发页面卡住：页面加载策略改为 `eager`（DOMContentLoaded 即返回），跨太平洋慢子资源挂起不再导致 `driver.get()` 卡满超时；新增 `safe_get` 容错跳转，超时后页面实际已就绪则继续流程，不再误判为连接失败
+- 修复诊断函数缺失 `import json`/`import requests` 导致页面超时诊断实际失效
+- 修复 ChromeDriver 版本错位：`/usr/bin/chromedriver` 固定路径仅限 Docker 使用，Actions 等环境改由 Selenium Manager 自动对齐版本
+- 截图压缩优化：压缩实现从 Pillow 切换到项目已有依赖 OpenCV，不为压缩单独引入新依赖；新增 `SCREENSHOT_QUALITY` 配置（默认 35，语义为质量上限），自适应搜索取逐通道 SSIM ≥ 0.95 的最低档，体积不超过所设质量的固定编码；色度 4:4:4 不降采样，修复彩色状态文字渗色；启用 JPEG 优化霍夫曼表与渐进式编码
+
+### 2026-08-10
+
+- 修复登录按钮 `StaleElementReferenceException`：填账号密码可能触发 Vue 重渲染导致 `login_button` 引用失效，改为填完后重新获取按钮再点击；同时 `visibility_of_element_located` 改为 `element_to_be_clickable` 确保 `enabled` 状态
+- 修复代理重试反复命中慢代理：删除 `_IN_ACTIONS` 硬编码，改为 `check_rainyun_blocked()` 实时探测 `app.rainyun.com` 可达性决定是否走代理（雨云拦截为动态策略，未拦截时直连）；`get_freeproxy_ip` 新增 `exclude_ips` 参数，重试时跳过本轮已失败代理；`check_rainyun_blocked` 异常分支细化（仅连接类异常判拦截，网络毛刺不误判）；拦截探测结果缓存 5 分钟避免重试反复吃 timeout
+- 修复直连场景下 renderer 超时误判为代理失败：动态探测改为直连后，Actions runner 性能波动导致的 renderer 超时被误判为 `proxy_failed=True`。区分代理/直连场景，有代理时触发换代理，直连时走普通重试
+- 新增页面加载超时诊断信息：记录浏览器状态（URL/title/readyState/page_source 长度）和服务端连通性（requests 探测响应时间），区分网络波动/服务端慢/页面资源卡住三种场景
+- 新增 Chrome 性能日志：页面超时时 dump 卡住期间的关键网络请求（失败请求/慢响应 TTFB>1s/主文档请求），可直接看出是 DNS/TTFB/资源下载哪个环节卡住
+- 移除改进版 freeproxy 依赖：拦截自动代理改用自建轻量级抓取模块（5 个国内代理源并发抓取 + 探针验证找到即停），`requirements.txt` 不再包含 `git+https` 的 GitHub 依赖，国内安装不受 DNS 污染影响
+- 移除 ip2region 离线定位依赖：国内源（89IP/快代理/齐云/开心）代理本身即 CN，ProxyScrape 自带国家码过滤，无需 ip2region.xdb
+
+### 2026-08-03 (v2.3)
+
+- 新增海外 IP 自动代理：海外环境（GitHub Actions、海外 VPS、Docker 等）被雨云拦截时，自动检测并抓取国内免费代理绕过拦截（基于改进版 freeproxy，找到可用即停，免配置）
+- 新增签到状态校验：点击领取奖励后轮询检查按钮是否变为"已完成"，检测验证码加载框（三个点）防止网络慢导致误判
+- 修复密码错误检测遗漏：密码错误时 toast 弹出后仅存在约 5 秒，但代码先等验证码超时后才检测，导致 toast 早已消失。改为验证码等待期间每 0.5 秒同时轮询 toast 错误提示，使用精确 XPath 定位 Vue-Toastification toast 元素，密码错误时秒级捕获
+- 修复签到按钮 XPath：去掉末尾 `/a`，签到完成后按钮变为"已完成"时不再抛 `NoSuchElementException`
+- 修复慢代理登录超时：用 `WebDriverWait` 轮询 URL 跳转替换固定 `sleep(5)`，最长等待 30 秒，避免代理慢导致误判"账号密码错误"
+- 修复重试代理复用：重试时复用上次代理 IP，避免换 IP 导致服务器 Cookie 失效进而被迫走密码登录
+- 修复截图并发竞争：多账号同秒截图时临时 PNG 文件名带账号标识，避免互相覆盖导致压缩失败
+- 修复截图压缩失败回退逻辑：压缩失败时不再回退原始 PNG（避免邮件体积过大），改为放弃截图
+- 优化登录失败诊断：区分"未配置账号密码"/"账号密码错误"/"跳转异常"，提示检查环境变量/GitHub Secrets
+- 修复签到失败时 Actions 仍显示绿色成功的问题（补 `sys.exit(1)`）
+- 精确化领取奖励按钮 xpath，避免误匹配"关注雨云"旁的同名按钮
+- 推送通知响应超时从 10 秒延长到 30 秒
+
+### 2026-03-30
+
+- CI环境下隐藏积分信息
+- 修复通知内容超长被截断问题，自动降级报告格式
+- 增加截图嵌入策略配置（all / failed_only / none）
 
 ### 2026-02-04
+
 - 支持多账号并发执行
 - 优化日志输出，增加用户标识，提升多账号管理的可读性
 - 关闭无图模式
 - 调整Action默认执行时间
 
-### 2026-03-30
-- CI环境下隐藏积分信息
-- 修复通知内容超长被截断问题，自动降级报告格式
-- 增加截图嵌入策略配置（all / failed_only / none）
+### 2026-02-03
+
+- 优化点击逻辑，避免重复签到时报错显示异常
+- 支持截图发送到通知功能中
+- 压缩图片，减少通知大小
+
+### 2026-01-31
+
+- 根据账号随机浏览器指纹，增加反爬虫机制。
+- 增加Cookie持久化功能，避免重复登录。
+- 无图模式，减少资源占用。
+- 新增代理IP支持，每个账号可独立使用不同代理IP。
+
+### 2026-01-30
+
+- 增加通知功能，支持PushPlus、WXPusher、钉钉、邮件通知。
+
+### 2026-01-29
+
+- 修复因前端弹窗导致的签到失败问题，优化自动化交互逻辑。
+- 增强安全性与易用性，支持通过 `.env` 配置账号密码及运行参数，并完善文档说明。
+
+</details>
+
+## 常见问题
+
+### Q: GitHub Actions / 海外 VPS 环境下签到失败，提示"代理过慢导致登录超时"或浏览器显示 This site can't be reached？
+
+雨云于 2026 年 8 月更新了海外 IP 拦截策略，海外环境（GitHub Actions、海外 VPS、Docker 等）访问 `app.rainyun.com` 会被拒绝连接。程序会自动检测拦截并抓取国内免费代理绕过。免费代理质量参差不齐，慢代理可能导致登录请求未在 30 秒内完成。程序会自动标记失败代理并换新代理重试，最多重试 3 次。如果所有代理都太慢，可以尝试：
+
+- 重新触发一次运行（每次抓取的代理不同）
+- 自行配置优质代理（设置环境变量 `HTTP_PROXY` / `HTTPS_PROXY`）
+
+### Q: 提示"账号或密码错误"但我的密码没问题？
+
+请先到 [雨云登录页](https://app.rainyun.com/auth/login) 手动登录确认账号密码是否正确。如果手动登录正常但签到仍报错，请提 [Issue](https://github.com/LeapYa/Rainyun-Qiandao/issues)。
+
+### Q: 日志显示"代理过慢"但实际上是密码错误？
+
+代理太慢时，登录 API 请求无法完成，页面既不跳转也不弹出错误提示，程序无法区分是代理问题还是密码问题。只有代理够快时，API 返回 400 后页面才会弹出 toast 错误提示，程序才能捕获并报告"账号或密码错误"。这种情况下多试几次（或换好代理）就能看到真正的错误原因。
+
+### Q: 提示"未配置雨云账号密码"？
+
+说明 `RAINYUN_USERNAME` 或 `RAINYUN_PASSWORD` 环境变量为空。请按 [食用方法](#食用方法) 中的步骤配置 GitHub Secrets。
+
+### Q: 签到成功但 Actions 显示红色失败？
+
+这通常是因为签到过程中出现了非致命异常（如截图保存失败），但签到本身已成功。查看日志中是否有"签到成功"字样即可确认。如果确实签到失败，日志会明确标注失败原因。
+
+### Q: 报错 `NoSuchElementException` / `TimeoutException`，提示找不到元素或等待超时？
+
+网页加载缓慢导致元素未及时渲染。可尝试延长超时等待时间，或更换连接性更好的国内主机。
+
+若日志显示“未找到签到入口”且按钮文字变为“去签到”，说明雨云页面已改版，请将代码更新到 v3.2 及以上。
+
+### Q: Fork 后定时任务不执行？
+
+GitHub 对 Fork 仓库的定时任务有限制，需要手动激活：
+
+1. 进入 Fork 仓库的 **Actions** 页面
+2. 点击 **I understand my workflows, go ahead and enable**
+3. 首次需要手动触发一次运行，之后定时任务才会生效
+
+另外注意：GitHub 规定**公开仓库 60 天内没有 commit 推送，会自动禁用 scheduled workflow**（定时签到每天在跑也不算"仓库活动"，只有提交才算）。被禁用前 GitHub 会发邮件提醒，届时到 Actions 页面手动 **Enable** 即可恢复。本项目已内置仓库保活机制（最后提交距今 ≥45 天时自动推送 keepalive 提交），只要定时任务还在正常运行就不会触线；若你的 Fork 停用过，手动 Enable 一次后保活机制会继续生效。
+
+### Q: Fork 后还需要手动 Sync fork 获取更新吗？
+
+v3.1 起不需要。仓库内置「同步上游仓库」workflow，每天北京时间 6:30 自动检查上游并合并更新到你的 Fork（你本地的修改在冲突时优先保留）。唯一的例外：v3.1 之前 Fork 的老仓库还没有这个 workflow，需手动 Sync fork 一次把 v3.1 拉下来，之后即全自动。
+
+### Q: 点了「500 积分」后一直停在弹窗 / 日志显示“等待签到完成中...”？
+
+雨云签到已改用 Cap 验证码，Cap 会检测 Selenium 的 `cdc_`、`navigator.webdriver` 以及 stealth/指纹篡改。`CLEAN_BROWSER` 默认开启（Docker 与 Actions 内置 Xvfb 有头环境），无需设置；VPS/青龙等无桌面 Linux 只需用 `xvfb-run` 运行。旧模式（headless + stealth + 指纹）已无法通过 Cap，该变量仅在调试对比时设为 `false`。
 
 ## 致谢
 
 本项目基于 [Rainyun-Qiandao](https://github.com/SerendipityR-2022/Rainyun-Qiandao) 开发，感谢原作者的开源贡献。
 
+验证码识别模块（ICR）移植自上游仓库，其思路源自 [RainyunCheckIn@FalseHappiness](https://github.com/FalseHappiness/RainyunCheckIn)，在此一并感谢。
+
+每日签到奖励选择功能（`DAILY_REWARD`）由 [@3259006402](https://github.com/3259006402) 在 [PR #4](https://github.com/LeapYa/Rainyun-Qiandao/pull/4) 贡献，感谢其提交。
+
 > [!NOTE]
 > **免责声明与致谢**
-> 
+>
 > - ⚠️ 本项目仅供技术交流与学习参考，请严格遵守相关法律法规，切勿将其用于任何商业或非法用途。
 > - 🚫 将本项目分享到任何雨云官方相关讨论社区/群组是极其不明智的行为，请不要这么做！
 > - 💡 开源不易，在您进行分发、搬运或二次开源时，请务必保留原项目出处及致谢信息，感谢您的理解与尊重！

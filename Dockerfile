@@ -69,9 +69,12 @@ RUN mkdir -p temp logs
 ENV PYTHONUNBUFFERED=1
 ENV DISPLAY=:99
 ENV TZ=Asia/Shanghai
+# 基础镜像自带 Xvfb，默认使用干净浏览器让页面自己的 Cap widget 完成验证
+ENV CLEAN_BROWSER=true
 
 RUN ln -snf /usr/share/zoneinfo/${TZ} /etc/localtime && \
     echo ${TZ} > /etc/timezone
 
-# 运行应用
-CMD ["python3", "rainyun.py"]
+# 干净模式（CLEAN_BROWSER）需要真实 DISPLAY。基础镜像的默认入口会起 supervisord/Xvfb，
+# 但本镜像把 CMD 换成 Python 后 Xvfb 不会自动启动，这里在签到进程前拉起 :99。
+CMD ["bash", "-lc", "rm -f /tmp/.X99-lock /tmp/.X11-unix/X99; Xvfb :99 -screen 0 1280x1024x24 -ac +extension RANDR >/tmp/xvfb.log 2>&1 & sleep 1; exec python3 rainyun.py"]

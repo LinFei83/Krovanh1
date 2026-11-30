@@ -59,6 +59,37 @@ def apply_browser_timezone(driver):
     except Exception as exc:
         logger.warning(f"设置浏览器时区失败: {exc}")
 
+# ==========================================
+# 每日签到奖励选择（DAILY_REWARD）
+# ==========================================
+# 新版签到弹窗里有多个奖励按钮（500 积分 / 抽奖券 × 1），点其中一个才会拉起腾讯验证码。
+# 由环境变量决定点哪个；不配置时默认 points，行为与改动前完全一致。
+DAILY_REWARD_CHOICES = {
+    "points": ("500积分",),
+    "lottery": ("抽奖券", "抽奖"),
+}
+DAILY_REWARD_ALIASES = {
+    "points": "points", "point": "points", "integral": "points", "integrals": "points",
+    "积分": "points", "500": "points", "500积分": "points", "500分": "points",
+    "lottery": "lottery", "ticket": "lottery", "tickets": "lottery",
+    "draw": "lottery", "raffle": "lottery",
+    "抽奖": "lottery", "抽奖券": "lottery", "券": "lottery",
+}
+
+
+def get_daily_reward_choice():
+    """读取每日签到奖励选择：points = 500 积分（默认），lottery = 抽奖券 × 1。"""
+    import re
+
+    raw = (os.getenv("DAILY_REWARD", "points") or "points").strip()
+    key = re.sub(r"[\s_\-]+", "", raw).lower()
+    choice = DAILY_REWARD_ALIASES.get(key)
+    if choice is None:
+        logger.warning(f"DAILY_REWARD=\"{raw}\" 无法识别（可选 points / lottery），按默认 points 处理")
+        return "points"
+    return choice
+
+
 # 全局变量，用于存储Selenium模块
 selenium_modules = None
 
@@ -75,6 +106,7 @@ def import_selenium_modules():
         from selenium.webdriver.support import expected_conditions as EC
         from selenium.webdriver.support.wait import WebDriverWait
         from selenium.common import TimeoutException
+        from selenium.common.exceptions import WebDriverException
         
         selenium_modules = {
             'webdriver': webdriver,
@@ -85,7 +117,8 @@ def import_selenium_modules():
             'By': By,
             'EC': EC,
             'WebDriverWait': WebDriverWait,
-            'TimeoutException': TimeoutException
+            'TimeoutException': TimeoutException,
+            'WebDriverException': WebDriverException
         }
     return selenium_modules
 
@@ -256,7 +289,7 @@ class PushPlusProvider(NotificationProvider):
         }
         try:
             logging.info(f"Sending PushPlus notification: {title} ({len(content.encode('utf-8'))} bytes)")
-            response = requests.post(url, json=data, timeout=10)
+            response = requests.post(url, json=data, timeout=30)
             result = response.json()
             if result.get('code') == 200:
                 logging.info("PushPlus notification sent successfully")
@@ -305,7 +338,7 @@ class WXPusherProvider(NotificationProvider):
                 target_desc += (" & " if target_desc else "") + f"Topics: {len(self.topic_ids)}"
                 
             logging.info(f"Sending WXPusher notification to {target_desc}: {title} ({len(content.encode('utf-8'))} bytes)")
-            response = requests.post(url, json=data, timeout=10)
+            response = requests.post(url, json=data, timeout=30)
             result = response.json()
             if result.get('code') == 1000: # WXPusher success code is 1000
                 logging.info("WXPusher notification sent successfully")
@@ -362,7 +395,7 @@ class DingTalkProvider(NotificationProvider):
         
         try:
             logging.info(f"Sending DingTalk notification: {title} ({len(md_text.encode('utf-8'))} bytes)")
-            response = requests.post(url, params=params, json=data, timeout=10)
+            response = requests.post(url, params=params, json=data, timeout=30)
             result = response.json()
             if result.get('errcode') == 0:
                 logging.info("DingTalk notification sent successfully")
@@ -1011,45 +1044,319 @@ def parse_proxy_response(response_text):
     return None
 
 
-def validate_proxy(proxy, timeout=10):
+# 雨云拦截探测结果缓存（避免重试时反复吃 8s timeout）
+# 拦截通常持续较久，缓存命中可让重试跳过重复探测；未拦截时不缓存，让重试有机会重新探测
+_blocked_cache = {'blocked': None, 'expire_at': 0}
+_BLOCKED_CACHE_TTL = 300  # 5 分钟
+
+
+def check_rainyun_blocked(timeout=8):
     """
-    测试代理是否可用
+    检测当前网络环境是否被雨云拦截（海外 IP 无法访问 app.rainyun.com）。
+    直连请求 app.rainyun.com，连接失败或超时则认为被拦截。
+    被拦截的结果缓存 5 分钟（拦截通常持续较久，避免重试时反复吃 8s timeout）；
+    未拦截的结果不缓存（让重试有机会重新探测，应对拦截恢复后切回直连）。
+    :param timeout: 请求超时时间（秒）
+    :return: True 表示被拦截（需要代理），False 表示可直连
+    """
+    import time as _time
+    # 命中缓存：被拦截且未过期，直接返回，跳过 8s timeout 探测
+    if _blocked_cache['blocked'] is True and _time.time() < _blocked_cache['expire_at']:
+        logger.debug("雨云拦截探测命中缓存（被拦截），跳过重复探测")
+        return True
+
+    import requests
+    try:
+        resp = requests.get("https://app.rainyun.com/", timeout=timeout, allow_redirects=False)
+        if resp.status_code in (200, 301, 302):
+            return False
+        logger.warning(f"直连 app.rainyun.com 返回异常状态码 {resp.status_code}，疑似被拦截")
+        _blocked_cache['blocked'] = True
+        _blocked_cache['expire_at'] = _time.time() + _BLOCKED_CACHE_TTL
+        return True
+    except (requests.ConnectionError, requests.Timeout, requests.exceptions.SSLError) as e:
+        # 连接被拒/超时/SSL握手失败是拦截的可靠信号
+        logger.warning(f"直连 app.rainyun.com 连接失败，疑似海外 IP 被拦截: {e}")
+        _blocked_cache['blocked'] = True
+        _blocked_cache['expire_at'] = _time.time() + _BLOCKED_CACHE_TTL
+        return True
+    except Exception as e:
+        # 其他异常（DNS 抖动、临时网络毛刺、库内部错误等）不能可靠判断为拦截，
+        # 按"未被拦截"处理走直连，避免偶发网络问题误触发慢代理分支
+        logger.warning(f"直连 app.rainyun.com 探测时发生非连接类异常，按未拦截处理（走直连）: {e}")
+        return False
+
+
+def validate_proxy(proxy, timeout=5, max_response_time=3):
+    """
+    测试代理是否可用且响应足够快。
+    仅能连通不够——浏览器会话需要加载多个资源，慢代理会导致页面加载不完整、
+    Cookie 无法正确送达服务器，进而被误判为"Cookie 失效"。
     :param proxy: 代理地址，格式为 ip:port
-    :param timeout: 超时时间（秒）
+    :param timeout: 请求超时时间（秒）
+    :param max_response_time: 最大允许响应时间（秒），超过则认为代理过慢
     :return: True 可用，False 不可用
     """
     import requests
-    
+
     if not proxy:
         return False
-    
+
     try:
         test_proxies = {
             "http": f"http://{proxy}",
             "https": f"http://{proxy}"
         }
-        
-        # 使用雨云网站测试代理连通性（更贴近实际使用场景）
+
+        # 使用 app.rainyun.com 测试代理连通性（这是实际被海外 IP 拦截的目标域名）
         logger.info(f"正在验证代理 {proxy} 的可用性...")
+        start_time = time.time()
         response = requests.get(
-            "https://www.rainyun.com",
+            "https://app.rainyun.com/",
             proxies=test_proxies,
             timeout=timeout
         )
-        
+        elapsed = time.time() - start_time
+
         if response.status_code == 200:
-            logger.info(f"代理 {proxy} 验证成功")
+            if elapsed > max_response_time:
+                logger.warning(f"代理 {proxy} 响应过慢（{elapsed:.1f}s > {max_response_time}s），放弃使用")
+                return False
+            logger.info(f"代理 {proxy} 验证成功（响应时间 {elapsed:.1f}s）")
             return True
         else:
             logger.warning(f"代理验证失败，状态码: {response.status_code}")
             return False
-            
+
     except requests.Timeout:
         logger.warning(f"代理 {proxy} 验证超时")
         return False
     except Exception as e:
         logger.warning(f"代理 {proxy} 验证失败: {e}")
         return False
+
+
+# ---- 轻量级免费代理抓取（自建，无第三方依赖）----
+# 替代改进版 freeproxy：5 个国内代理源并发抓取 + 探针验证找到即停，
+# 避免 pip install git+https 从 GitHub 拉取依赖时受 DNS 污染影响。
+
+_RANDOM_UA_POOL = [
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0",
+]
+
+
+def _proxy_scraper_headers(referer=None):
+    """构造反反爬 headers：随机 UA + 随机 X-Forwarded-For 公网 IP。"""
+    headers = {
+        "User-Agent": random.choice(_RANDOM_UA_POOL),
+        "X-Forwarded-For": ".".join(str(random.randint(1, 254)) for _ in range(4)),
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+    }
+    if referer:
+        headers["Referer"] = referer
+    return headers
+
+
+def _extract_ip_port(text):
+    """从任意文本（纯文本/HTML/JSON）中提取所有合法的 ip:port 字符串。"""
+    import re
+    _OCTET = r'(?:25[0-5]|2[0-4]\d|1?\d?\d)'
+    # 前后加数字边界断言，避免从 999.1.1.1:80 中误提取 99.1.1.1:80
+    pattern = rf'(?<!\d)((?:{_OCTET}\.){{3}}{_OCTET}):(\d{{2,5}})(?!\d)'
+    return {
+        f"{ip}:{port}"
+        for ip, port in re.findall(pattern, text)
+        if 1 <= int(port) <= 65535
+    }
+
+
+def _scrape_ip89():
+    """89IP：国内纯文本 API，单次返回约 200 个代理。"""
+    import requests
+    resp = requests.get(
+        "https://api.89ip.cn/tqdl.html",
+        params={"api": "1", "num": "200", "port": "", "address": "", "isp": ""},
+        headers=_proxy_scraper_headers(), timeout=10,
+    )
+    resp.raise_for_status()
+    return _extract_ip_port(resp.text)
+
+
+def _scrape_kuaidaili():
+    """快代理：HTML 页面（HTTP 高匿），正则提取 ip:port。"""
+    import requests
+    headers = _proxy_scraper_headers(referer="https://www.kuaidaili.com/free/")
+    result = set()
+    for page in range(1, 3):
+        try:
+            resp = requests.get(
+                f"https://www.kuaidaili.com/free/inha/{page}/",
+                headers=headers, timeout=10,
+            )
+            resp.raise_for_status()
+            result |= _extract_ip_port(resp.text)
+        except Exception:
+            continue
+    return result
+
+
+def _scrape_kxdaili():
+    """开心代理：HTML 页面（高匿），正则提取 ip:port。"""
+    import requests
+    headers = _proxy_scraper_headers(referer="http://www.kxdaili.com/dailiip.html")
+    result = set()
+    for page in range(1, 3):
+        try:
+            resp = requests.get(
+                f"http://www.kxdaili.com/dailiip/1/{page}.html",
+                headers=headers, timeout=10,
+            )
+            resp.raise_for_status()
+            result |= _extract_ip_port(resp.text)
+        except Exception:
+            continue
+    return result
+
+
+def _scrape_qiyunip():
+    """齐云IP：HTML 页面，正则提取 ip:port。"""
+    import requests
+    result = set()
+    for page in range(1, 3):
+        try:
+            resp = requests.get(
+                f"https://www.qiyunip.com/freeProxy/{page}.html",
+                headers=_proxy_scraper_headers(), timeout=10,
+            )
+            resp.raise_for_status()
+            result |= _extract_ip_port(resp.text)
+        except Exception:
+            continue
+    return result
+
+
+def _scrape_proxyscrape():
+    """ProxyScrape：JSON API，过滤中国大陆代理。"""
+    import requests
+    resp = requests.get(
+        "https://api.proxyscrape.com/v4/free-proxy-list/get",
+        params={
+            "request": "get_proxies", "skip": "0",
+            "proxy_format": "protocolipport", "format": "json", "limit": "1000",
+        },
+        headers=_proxy_scraper_headers(), timeout=10,
+    )
+    resp.raise_for_status()
+    result = set()
+    for item in resp.json().get("proxies", []):
+        if not item.get("alive"):
+            continue
+        # 仅保留中国大陆代理，海外代理无法绕过雨云的海外 IP 拦截
+        if item.get("ip_data", {}).get("countryCode", "").upper() != "CN":
+            continue
+        ip, port = item.get("ip", ""), str(item.get("port", ""))
+        if ip and port:
+            result.add(f"{ip}:{port}")
+    return result
+
+
+# 代理源注册表：89IP/快代理/齐云/开心均为国内源（代理本身就是 CN），
+# ProxyScrape 自带国家码在 _scrape_proxyscrape 内过滤 CN，无需 ip2region 离线定位。
+_PROXY_SCRAPERS = [
+    _scrape_ip89, _scrape_kuaidaili, _scrape_kxdaili,
+    _scrape_qiyunip, _scrape_proxyscrape,
+]
+
+
+def get_freeproxy_ip(exclude_ips=None):
+    """
+    自建轻量级代理抓取：并发抓取 5 个国内免费代理源，以 app.rainyun.com 为探针
+    并发验证（状态 200 且响应 ≤3s），找到可用代理即停。无第三方依赖。
+    :param exclude_ips: 本轮重试内已失败过的代理集合（"ip:port" 字符串），
+                        命中即跳过，避免反复抓到同一个慢代理。
+    :return: 代理地址字符串 "ip:port"，无可用代理时返回 None
+    """
+    import concurrent.futures
+    import requests
+    try:
+        import urllib3
+        urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+    except Exception:
+        pass
+
+    exclude_ips = set(exclude_ips or [])
+    # 已有失败代理时多验证几个候选，避免凑不够 need 时卡在黑名单代理上
+    need = max(1, len(exclude_ips) + 3) if exclude_ips else 1
+
+    logger.info("正在抓取国内免费代理（5 源并发，以 app.rainyun.com 为探针验证）...")
+
+    # 阶段1：并发抓取所有源，单个源失败不影响其他源
+    all_proxies = set()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as executor:
+        future_map = {executor.submit(scraper): scraper.__name__ for scraper in _PROXY_SCRAPERS}
+        try:
+            for future in concurrent.futures.as_completed(future_map, timeout=20):
+                name = future_map[future]
+                try:
+                    scraped = future.result()
+                    if scraped:
+                        logger.info(f"代理源 {name} 抓取到 {len(scraped)} 个代理")
+                        all_proxies |= scraped
+                except Exception as e:
+                    logger.warning(f"代理源 {name} 抓取失败: {e}")
+        except concurrent.futures.TimeoutError:
+            logger.warning("部分代理源抓取超时（20s），已跳过")
+
+    candidates = [p for p in all_proxies if p not in exclude_ips]
+    if not candidates:
+        logger.warning("未抓取到任何代理")
+        return None
+
+    logger.info(f"共 {len(candidates)} 个候选代理（已排除 {len(exclude_ips)} 个黑名单），开始并发验证...")
+
+    # 阶段2：并发验证，找到 need 个可用即停
+    working = []
+    working_lock = threading.Lock()
+    stop_event = threading.Event()
+
+    def _validate(proxy_str):
+        if stop_event.is_set():
+            return None
+        try:
+            proxies = {"http": f"http://{proxy_str}", "https": f"http://{proxy_str}"}
+            resp = requests.get("https://app.rainyun.com/", proxies=proxies, timeout=5)
+            # 慢代理（>3s）会导致页面加载不完整、Cookie 无法送达，被误判为"Cookie 失效"
+            if resp.status_code == 200 and resp.elapsed.total_seconds() <= 3:
+                return proxy_str
+        except Exception:
+            pass
+        return None
+
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=64)
+    future_map = {executor.submit(_validate, p): p for p in candidates}
+    try:
+        for future in concurrent.futures.as_completed(future_map):
+            result = future.result()
+            if result:
+                with working_lock:
+                    working.append(result)
+                    if len(working) >= need:
+                        stop_event.set()
+                        break
+    finally:
+        executor.shutdown(wait=False)
+
+    if not working:
+        logger.warning("未找到可用的国内代理")
+        return None
+
+    proxy = working[0]
+    logger.info(f"获取到可用国内代理: {proxy}（共验证通过 {len(working)} 个）")
+    return proxy
 
 
 # SVG图标
@@ -1375,8 +1682,8 @@ def save_screenshot(driver, account_id, status="success", error_msg=""):
         timestamp = now_local().strftime("%Y%m%d_%H%M%S")
         masked_account = f"{account_id[:3]}xxx{account_id[-3:] if len(account_id) > 6 else account_id}"
         
-        # 先保存原始 PNG 截图
-        temp_filepath = os.path.join(screenshot_dir, f"temp_{timestamp}.png")
+        # 先保存原始 PNG 截图（文件名带账号，避免多账号同秒截图时互相覆盖）
+        temp_filepath = os.path.join(screenshot_dir, f"temp_{masked_account}_{timestamp}.png")
         if not driver.save_screenshot(temp_filepath):
             logger.error(f"无法保存截图到: {temp_filepath}")
             return None
@@ -1393,13 +1700,12 @@ def save_screenshot(driver, account_id, status="success", error_msg=""):
         original_size = os.path.getsize(temp_filepath)
         compressed_size = compress_screenshot(temp_filepath, compressed_filepath)
         
-        # 删除临时 PNG 文件
-        try:
-            os.remove(temp_filepath)
-        except:
-            pass
-        
         if compressed_size:
+            # 压缩成功后才删除临时 PNG 文件
+            try:
+                os.remove(temp_filepath)
+            except:
+                pass
             compression_ratio = (1 - compressed_size / original_size) * 100
             status_text = "成功" if status == "success" else "失败"
             logger.info(f"已保存{status_text}截图: {compressed_filepath} (压缩率: {compression_ratio:.1f}%, {original_size/1024:.1f}KB -> {compressed_size/1024:.1f}KB)")
@@ -1409,18 +1715,28 @@ def save_screenshot(driver, account_id, status="success", error_msg=""):
             
             return compressed_filepath
         else:
-            # 压缩失败，使用原始文件
-            logger.warning("截图压缩失败，使用原始文件")
-            return temp_filepath
+            # 压缩失败：删除临时文件，返回 None（不回退原始 PNG，避免邮件体积过大）
+            logger.error(f"截图压缩失败，放弃截图（原始 PNG {original_size/1024:.1f}KB 过大，不回退）")
+            try:
+                os.remove(temp_filepath)
+            except:
+                pass
+            return None
             
     except Exception as e:
         logger.error(f"保存截图时出错: {e}")
         return None
 
 
-def compress_screenshot(input_path, output_path, max_width=800, quality=35):
-    """先本地 Pillow 压缩，如果配置了 TinyPNG 则二次压缩"""
-    result = compress_with_pillow(input_path, output_path, max_width, quality)
+def compress_screenshot(input_path, output_path, max_width=800, quality=None):
+    """先本地 OpenCV 压缩，如果配置了 TinyPNG 则二次压缩"""
+    if quality is None:
+        try:
+            quality = int(os.getenv("SCREENSHOT_QUALITY", "35"))
+        except ValueError:
+            quality = 35
+        quality = max(10, min(100, quality))
+    result = compress_with_cv2(input_path, output_path, max_width, quality)
     if not result:
         return None
     
@@ -1478,24 +1794,79 @@ def compress_with_tinypng(input_path, output_path, api_key):
         return None
 
 
-def compress_with_pillow(input_path, output_path, max_width=1280, quality=40):
-    """使用 Pillow 本地压缩"""
+def _ssim_channel(gray_a, gray_b):
+    import cv2
+
+    C1 = (0.01 * 255) ** 2
+    C2 = (0.03 * 255) ** 2
+    a = gray_a.astype("float64")
+    b = gray_b.astype("float64")
+    mu_a = cv2.GaussianBlur(a, (7, 7), 1.5)
+    mu_b = cv2.GaussianBlur(b, (7, 7), 1.5)
+    var_a = cv2.GaussianBlur(a * a, (7, 7), 1.5) - mu_a * mu_a
+    var_b = cv2.GaussianBlur(b * b, (7, 7), 1.5) - mu_b * mu_b
+    cov_ab = cv2.GaussianBlur(a * b, (7, 7), 1.5) - mu_a * mu_b
+    ssim_map = ((2 * mu_a * mu_b + C1) * (2 * cov_ab + C2)) / \
+               ((mu_a * mu_a + mu_b * mu_b + C1) * (var_a + var_b + C2))
+    return float(ssim_map.mean())
+
+
+def _ssim(img_a, img_b):
+    """两张彩色图的结构相似度（0~1），取三通道最差值，数值越低画质损失越大"""
+    return min(_ssim_channel(img_a[:, :, c], img_b[:, :, c]) for c in range(3))
+
+
+# 自适应压缩的可读性底线：SSIM 低于此值视为「看不清了」
+SSIM_FLOOR = 0.95
+# 自适应搜索的最低质量档，再低文字笔画会明显崩坏
+MIN_JPEG_QUALITY = 15
+
+
+def compress_with_cv2(input_path, output_path, max_width=1280, quality=40):
+    """OpenCV 压缩截图。quality 为上限：从上限逐档下调，取 SSIM 仍达标的最低档"""
     try:
-        from PIL import Image
-        
-        with Image.open(input_path) as img:
-            if img.mode in ('RGBA', 'P'):
-                img = img.convert('RGB')
-            
-            w, h = img.size
-            if w > max_width:
-                img = img.resize((max_width, int(h * max_width / w)), Image.Resampling.LANCZOS)
-            
-            img.save(output_path, 'JPEG', quality=quality, optimize=True)
-        
+        import cv2
+
+        img = cv2.imread(input_path, cv2.IMREAD_COLOR)
+        if img is None:
+            logger.warning(f"OpenCV 无法读取截图: {input_path}")
+            return None
+
+        h, w = img.shape[:2]
+        if w > max_width:
+            img = cv2.resize(img, (max_width, int(h * max_width / w)), interpolation=cv2.INTER_AREA)
+
+        # 4:4:4：色度不降采样，避免彩色文字边缘串色
+        encode_params = [cv2.IMWRITE_JPEG_OPTIMIZE, 1, cv2.IMWRITE_JPEG_PROGRESSIVE, 1,
+                         cv2.IMWRITE_JPEG_SAMPLING_FACTOR, cv2.IMWRITE_JPEG_SAMPLING_FACTOR_444]
+
+        chosen_buf = None
+        chosen_q = quality
+        chosen_ssim = 1.0
+        for q in range(quality, MIN_JPEG_QUALITY - 1, -5):
+            ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, q] + encode_params)
+            if not ok:
+                continue
+            ssim = _ssim(img, cv2.imdecode(buf, cv2.IMREAD_COLOR))
+            if ssim < SSIM_FLOOR:
+                break
+            chosen_buf, chosen_q, chosen_ssim = buf, q, ssim
+
+        if chosen_buf is None:
+            # 上限档位自己就不达标，尊重上限原样输出
+            ok, chosen_buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, quality] + encode_params)
+            if not ok:
+                logger.warning(f"OpenCV 无法编码 JPEG: {input_path}")
+                return None
+        elif chosen_q < quality:
+            logger.info(f"自适应压缩: 上限 q{quality} -> q{chosen_q} (SSIM {chosen_ssim:.3f})")
+
+        with open(output_path, "wb") as f:
+            f.write(chosen_buf.tobytes())
+
         return os.path.getsize(output_path)
     except Exception as e:
-        logger.debug(f"Pillow 压缩出错: {e}")
+        logger.warning(f"OpenCV 压缩出错: {e}")
         return None
 
 def cleanup_old_screenshots(screenshot_dir, days=7):
@@ -1569,7 +1940,8 @@ def run_all_accounts():
             'password': password,
             'result': None,
             'retry_count': 0,
-            'index': i + 1
+            'index': i + 1,
+            'failed_proxies': set(),  # 本轮重试内已失败过的代理 IP，下次抓取时跳过
         }
     
     # 待执行的账号列表
@@ -1600,8 +1972,21 @@ def run_all_accounts():
                 account_idx = results[username]['index']
                 retry_info = f"（第 {results[username]['retry_count'] + 1} 次尝试）" if results[username]['retry_count'] > 0 else ""
                 logger.info(f"========== 启动账号 {account_idx}/{len(accounts)} {retry_info} ==========")
-                
-                future = executor.submit(run_checkin, username, password)
+
+                # 重试时复用上次代理，避免换 IP 导致 Cookie 失效。
+                # 但如果上次失败是代理问题（proxy_failed），则不复用——慢代理通过了 validate_proxy
+                # 却无法支撑浏览器会话，复用只会重复同样的失败。
+                reuse_proxy = None
+                if results[username]['result'] and results[username]['result'].get('proxy'):
+                    if not results[username]['result'].get('proxy_failed'):
+                        reuse_proxy = results[username]['result']['proxy']
+                    else:
+                        logger.info(f"上次失败由代理引起，不复用旧代理，重新抓取")
+
+                # 传入本轮已失败过的代理集合，重新抓取时跳过这些 IP，
+                # 避免源抓取顺序固定导致反复命中同一个慢代理
+                failed_proxies = results[username]['failed_proxies']
+                future = executor.submit(run_checkin, username, password, reuse_proxy, failed_proxies)
                 future_to_account[future] = username
 
             # 获取结果
@@ -1617,6 +2002,10 @@ def run_all_accounts():
                         logger.info(f"✅ 账号 {account_idx} 签到成功")
                     else:
                         logger.error(f"❌ 账号 {account_idx} 签到失败: {result['msg']}")
+                        # 代理确认失败时，把该代理 IP 记入黑名单，下次重试抓取时跳过，
+                        # 避免源抓取顺序固定导致反复命中同一个慢代理（密码错误等非代理失败不记）
+                        if result.get('proxy_failed') and result.get('proxy'):
+                            results[username]['failed_proxies'].add(result['proxy'])
                         results[username]['retry_count'] += 1
                         # 还没达到最大重试次数，加入待重试列表
                         if results[username]['retry_count'] <= max_retries:
@@ -1722,7 +2111,7 @@ def run_all_accounts():
             
             # 一次性生成 7 份内容，由各 Provider 按自身限制自动选择
             context = {
-                'html_email':        generate_html_report(final_results, screenshot_mode='all'), # 邮件无限制，强制全带截图
+                'html_email':        generate_html_report(final_results, screenshot_mode=screenshot_mode),
                 'html_full':         generate_html_report(final_results, screenshot_mode=screenshot_mode),
                 'html_lite':         generate_html_report(final_results, screenshot_mode='none'),
                 'markdown_full':     generate_markdown_report(final_results, compact=False),
@@ -1763,52 +2152,73 @@ def init_selenium(account_id: str, proxy: str = None):
     Service = modules['Service']
     
     ops = Options()
+    clean_browser = os.getenv("CLEAN_BROWSER", "true").lower() != "false"
+    if clean_browser:
+        # 保留真实浏览器特征：关闭 AutomationControlled，移除 enable-automation 开关。
+        # Cap 的 instrumentation 会检测 Selenium/CDP/stealth 篡改，干净模式尽量不做这些。
+        ops.add_argument("--disable-blink-features=AutomationControlled")
+        ops.add_experimental_option("excludeSwitches", ["enable-automation"])
+        ops.add_experimental_option("useAutomationExtension", False)
     ops.add_argument("--no-sandbox")
     ops.add_argument("--disable-dev-shm-usage")  # Docker 环境优化
     ops.add_argument("--disable-extensions")
     ops.add_argument("--disable-plugins")
+    # 开启性能日志：页面加载超时时可 dump 网络时间线，定位是 DNS/TTFB/资源下载哪个环节卡住
+    ops.set_capability("goog:loggingPrefs", {"performance": "ALL"})
+    # 页面加载策略用 eager：DOMContentLoaded 即返回，不等慢子资源挂起卡满超时造成假失败；
+    # 后续流程靠 WebDriverWait 等元素渲染，不依赖 load 事件
+    ops.page_load_strategy = "eager"
     
     # 配置代理
     if proxy:
         ops.add_argument(f"--proxy-server=http://{proxy}")
         logger.info(f"浏览器已配置代理: {proxy}")
     
-    # 添加账号专属 User-Agent（相同账号每次相同）
-    user_agent = get_random_user_agent(account_id)
-    ops.add_argument(f"--user-agent={user_agent}")
-    logger.info(f"使用 User-Agent: {user_agent[:50]}...")  # 只显示前50个字符
+    # 添加账号专属 User-Agent（相同账号每次相同）；干净模式使用 Chrome 原生 UA
+    if clean_browser:
+        logger.info("使用 Chrome 原生 User-Agent（CLEAN_BROWSER=true）")
+    else:
+        user_agent = get_random_user_agent(account_id)
+        ops.add_argument(f"--user-agent={user_agent}")
+        logger.info(f"使用 User-Agent: {user_agent[:50]}...")  # 只显示前50个字符
     
     
     if debug:
         ops.add_experimental_option("detach", True)
     
-    # 设置窗口大小（避免因窗口太小导致元素重叠或误点击）
-    ops.add_argument("--window-size=1920,1080")
+    # 设置窗口大小（干净模式下控制在常见 Xvfb 屏幕内，避免触发 window_exceeds_screen）
+    ops.add_argument("--window-size=1280,900" if clean_browser else "--window-size=1920,1080")
     
     if linux:
-        ops.add_argument("--headless")
-        ops.add_argument("--disable-gpu")
+        if not clean_browser:
+            ops.add_argument("--headless")
+            ops.add_argument("--disable-gpu")
+        elif not os.environ.get("DISPLAY"):
+            logger.warning("CLEAN_BROWSER 在 Linux 下需要 DISPLAY/Xvfb，Chrome 可能无法启动")
 
         # 检测 ChromeDriver 路径
-        # Docker (Selenium镜像) 使用固定路径
-        # GitHub Actions 等环境使用 Selenium Manager 自动管理
+        # 仅 Docker 使用固定路径 /usr/bin/chromedriver；Actions runner 预装的同名文件
+        # 版本与 setup-chrome 装的 Chrome 不一致，故仅 /.dockerenv 存在时才用
         chromedriver_path = "/usr/bin/chromedriver"
-        
-        if os.path.exists(chromedriver_path):
-            # Docker 环境：使用固定路径
+
+        if os.path.exists("/.dockerenv") and os.path.exists(chromedriver_path):
             logger.info(f"使用 Docker 镜像的 ChromeDriver: {chromedriver_path}")
             service = Service(chromedriver_path)
         else:
-            # GitHub Actions 等环境：使用 Selenium Manager 自动管理
             logger.info("使用 Selenium Manager 自动管理 ChromeDriver")
             service = Service()
         
-        return webdriver.Chrome(service=service, options=ops)
+        driver = webdriver.Chrome(service=service, options=ops)
+        # 限制页面加载时间：慢代理下防止 driver.get() 无限阻塞
+        driver.set_page_load_timeout(30)
+        return driver
     else:
         # Windows 环境
         # 使用 Selenium Manager 自动处理驱动下载和路径匹配
         service = Service()
-        return webdriver.Chrome(service=service, options=ops)
+        driver = webdriver.Chrome(service=service, options=ops)
+        driver.set_page_load_timeout(30)
+        return driver
 
 
 def download_image(url, filename, user_agent=None):
@@ -1851,28 +2261,6 @@ def get_height_from_style(style):
     return re.search(r'height:\s*([\d.]+)px', style).group(1)
 
 
-
-
-# 全局变量，用于存储OCR模型 (单例模式)
-_ocr_model = None
-_det_model = None
-_model_lock = threading.Lock()
-# 推理锁，防止多线程同时调用模型导致内部状态冲突
-_inference_lock = threading.Lock()
-
-def get_shared_ocr_models():
-    """获取全局共享的 OCR 模型实例 (线程安全)"""
-    global _ocr_model, _det_model
-    if _ocr_model is None or _det_model is None:
-        with _model_lock:
-            # 双重检查锁定
-            if _ocr_model is None or _det_model is None:
-                import ddddocr
-                logger.info("正在加载OCR模型...")
-                _ocr_model = ddddocr.DdddOcr(ocr=True, show_ad=False)
-                _det_model = ddddocr.DdddOcr(det=True, show_ad=False)
-    return _ocr_model, _det_model
-
 class CaptchaProvider:
     """验证码提供者基类"""
     def solve(self, driver, timeout, retry_stats, logger_adapter):
@@ -1897,10 +2285,10 @@ class TencentCaptchaProvider(CaptchaProvider):
         By = modules['By']
         ActionChains = modules['ActionChains']
         TimeoutException = modules['TimeoutException']
-        
+
         if retry_stats is None:
             retry_stats = {'count': 0}
-            
+
         try:
             wait = WebDriverWait(driver, min(timeout, 3))
             try:
@@ -1911,194 +2299,39 @@ class TencentCaptchaProvider(CaptchaProvider):
 
             # 延迟导入，只在需要时加载
             import cv2
-            
-            # 使用全局单例模型，避免重复加载导致 OOM
-            ocr, det = get_shared_ocr_models()
-            
+            import ICR
+
             wait = WebDriverWait(driver, timeout)
             self._download_captcha_img(driver, timeout, logger_adapter)
-            
+
             logger_adapter.info("开始处理验证码图片并识别")
-            
-            # 分割待选图块（sprite.jpg）
-            import cv2
-            import numpy as np
-            raw_sprite = cv2.imread("temp/sprite.jpg")
-            if raw_sprite is not None:
-                w_raw = raw_sprite.shape[1]
-                for i in range(3):
-                    temp = raw_sprite[:, w_raw // 3 * i: w_raw // 3 * (i + 1)]
-                    cv2.imwrite(f"temp/sprite_{i + 1}.jpg", temp)
-            
+
             captcha = cv2.imread("temp/captcha.jpg")
-            with open("temp/captcha.jpg", 'rb') as f:
-                captcha_b = f.read()
-            
-            # 目标检测（使用推理锁）
-            with _inference_lock:
-                bboxes = det.detection(captcha_b)
-            
-            # 提取候选框图片和坐标信息
-            spec_infos = []
-            for i in range(len(bboxes)):
-                x1, y1, x2, y2 = bboxes[i]
-                spec = captcha[y1:y2, x1:x2]
-                if not self._is_meaningful_candidate_crop(spec):
-                    logger_adapter.info(f"候选框 {i + 1} 前景过弱，判定为空白/噪声，跳过")
-                    continue
-                spec_path = f"temp/spec_{i + 1}.jpg"
-                cv2.imwrite(spec_path, spec)
-                pos = f"{int((x1 + x2) / 2)},{int((y1 + y2) / 2)}"
-                spec_infos.append({
-                    "path": spec_path,
-                    "pos": pos,
-                    "index": i,
-                    "bbox": (x1, y1, x2, y2),
-                })
-                
-            # --- 阶段 1: 基于目标检测 + OCR/SIFT 的全局分配 ---
-            best_assignment = None
-            best_total_score = -1.0
-            sprite_profiles = []
-            
-            if len(spec_infos) >= 3:
-                import itertools
-                score_matrix = []
-                for j in range(3):
-                    sprite_path = f"temp/sprite_{j + 1}.jpg"
-                    sprite_profile = self._build_sprite_profile(sprite_path, ocr)
-                    sprite_profiles.append(sprite_profile)
-                    sprite_scores = []
-                    for k, spec in enumerate(spec_infos):
-                        score, is_semantic = self._compute_score(
-                            sprite_path,
-                            spec["path"],
-                            ocr,
-                            sprite_profile=sprite_profile,
-                        )
-                        sprite_scores.append(score)
-                        logger_adapter.debug(f"目标 {j + 1} -> 候选 {k + 1}: 得分 {score:.2f} (语义匹配: {is_semantic})")
-                    score_matrix.append(sprite_scores)
-                
-                all_spec_indices = list(range(len(spec_infos)))
-                for perm in itertools.permutations(all_spec_indices, 3):
-                    total_score = score_matrix[0][perm[0]] + score_matrix[1][perm[1]] + score_matrix[2][perm[2]]
-                    if total_score > best_total_score:
-                        best_total_score = total_score
-                        best_assignment = perm
-            
-            MIN_ACCEPTABLE_TOTAL_SCORE = 2.0
+
+            # ICR 纯算法识别：黑色区域分割 + 多角度模板匹配，一次出全部目标坐标
+            matches = ICR.main("temp/captcha.jpg", "temp/sprite.jpg")
             final_click_positions = []
-            use_fallback = False
-            assigned_scores = []
-            
-            if best_assignment is not None and best_total_score >= MIN_ACCEPTABLE_TOTAL_SCORE:
-                assigned_scores = [score_matrix[j][best_assignment[j]] for j in range(3)]
-                min_assigned_score = min(assigned_scores)
-                glyph_low_confidence = False
-                if sprite_profiles:
-                    for j, score in enumerate(assigned_scores):
-                        profile = sprite_profiles[j] if j < len(sprite_profiles) else None
-                        if profile and profile.get("is_glyph") and score < 4.0:
-                            glyph_low_confidence = True
-                            logger_adapter.warning(
-                                f"图案 {j + 1} 被识别为字形，但局部候选最高分仅 {score:.2f}，"
-                                "怀疑正确字符未被候选框截到，降级使用全图搜索..."
-                            )
-                            break
-
-                if min_assigned_score <= 0 or glyph_low_confidence:
-                    logger_adapter.warning(
-                        f"一阶段存在低可信目标（最低单项得分 {min_assigned_score:.2f}），"
-                        "放弃直接提交，降级使用全图边缘模板匹配..."
-                    )
-                    use_fallback = True
-                else:
-                    logger_adapter.info(f"成功找到全局最优组合，验证码一阶段置信分: {best_total_score:.2f}")
-                    for j in range(3):
-                        sprite_path = f"temp/sprite_{j + 1}.jpg"
-                        spec_idx = best_assignment[j]
-                        spec_info = spec_infos[spec_idx]
-                        positon = spec_info["pos"]
-                        score = score_matrix[j][spec_idx]
-                        profile = sprite_profiles[j] if j < len(sprite_profiles) else None
-                        if profile and profile.get("is_glyph"):
-                            logger_adapter.info(
-                                f"--> 图案 {j + 1} 选择候选框 {spec_idx + 1} 位于 ({positon})，"
-                                f"单项得分：{score:.2f}，字形目标使用候选框中心，跳过局部精修"
-                            )
-                        else:
-                            refined_pos, refined_score = self._find_sprite_by_template(
-                                sprite_path,
-                                "temp/captcha.jpg",
-                                search_box=spec_info["bbox"],
-                                padding=12,
-                                target_profile=profile,
-                            )
-                            if refined_pos:
-                                positon = refined_pos
-                                logger_adapter.info(
-                                    f"--> 图案 {j + 1} 选择候选框 {spec_idx + 1}，候选框中心 ({spec_info['pos']}) -> "
-                                    f"局部精修坐标 ({positon})，单项得分：{score:.2f}，精修边缘分：{refined_score:.2f}"
-                                )
-                            else:
-                                logger_adapter.info(
-                                    f"--> 图案 {j + 1} 选择候选框 {spec_idx + 1} 位于 ({positon})，"
-                                    f"单项得分：{score:.2f}，局部精修失败，回退候选框中心"
-                                )
-                        final_click_positions.append(positon)
-            else:
-                score_info = f"{best_total_score:.2f}" if best_assignment is not None else "候选框不足3个"
-                logger_adapter.warning(f"局部目标检测不佳（得分 {score_info} < {MIN_ACCEPTABLE_TOTAL_SCORE}），降级使用全图边缘模板匹配...")
-                use_fallback = True
-                
-            # --- 阶段 2: 全图边缘模板匹配搜索 ---
-            if use_fallback:
-                fallback_candidates = []
-                for j in range(3):
-                    sprite_path = f"temp/sprite_{j + 1}.jpg"
-                    candidates = self._find_template_candidates(
-                        sprite_path,
-                        "temp/captcha.jpg",
-                        top_k=5,
-                        min_distance=24,
-                        target_profile=sprite_profiles[j] if j < len(sprite_profiles) else None,
-                    )
-                    fallback_candidates.append(candidates)
-                    if candidates:
-                        top_candidate = candidates[0]
-                        logger_adapter.info(
-                            f"--> [全图匹配] 图案 {j + 1} 首选坐标 ({top_candidate['pos']})，"
-                            f"候选数：{len(candidates)}，边缘响应分：{top_candidate['score']:.2f}"
-                        )
-                    else:
-                        logger_adapter.info(f"--> [全图匹配] 图案 {j + 1} 未找到候选坐标")
-
-                selected_candidates, fallback_total_score = self._select_best_candidate_combo(
-                    fallback_candidates,
-                    min_distance=24,
+            for match in matches:
+                rect = match['bg_rect']
+                x, y = int(rect[0] + rect[2] / 2), int(rect[1] + rect[3] / 2)
+                logger_adapter.info(
+                    f"--> 图案 {match['sprite_idx'] + 1} 位于 ({x}, {y})，"
+                    f"旋转 {match['angle']}°，相似度 {match['similarity']:.1f}%"
                 )
-                final_click_positions = [candidate["pos"] for candidate in selected_candidates]
-                
-                # Canny 响应度如果在 0.15 以下，说明可能图太花导致边缘都消失
-                MIN_FALLBACK_TOTAL_SCORE = 0.75
-                if fallback_total_score < MIN_FALLBACK_TOTAL_SCORE or len(final_click_positions) < 3:
-                    logger_adapter.error(
-                        f"全图匹配响应度过低 ({fallback_total_score:.2f} < {MIN_FALLBACK_TOTAL_SCORE:.2f})，放弃提交并刷新"
-                    )
-                    self._save_captcha_debug_bundle(
-                        logger_adapter,
-                        stage="fallback_low_score",
-                        retry_count=retry_stats['count'],
-                        extra={
-                            "fallback_total_score": fallback_total_score,
-                            "click_positions": final_click_positions,
-                        },
-                    )
-                    final_click_positions = []  # 触发失败换图逻辑
-            
-            # --- 执行点击动作 ---
-            if len(final_click_positions) == 3:
+                final_click_positions.append(f"{x},{y}")
+
+            if len(final_click_positions) != 3:
+                logger_adapter.error(
+                    f"识别出的目标数为 {len(final_click_positions)}（期望 3 个），放弃提交并刷新"
+                )
+                self._save_captcha_debug_bundle(
+                    logger_adapter,
+                    stage="recognition_count_mismatch",
+                    retry_count=retry_stats['count'],
+                    extra={"click_positions": final_click_positions},
+                )
+                retry_stats['count'] += 1
+            else:
                 for positon in final_click_positions:
                     slideBg = wait.until(EC.visibility_of_element_located((By.XPATH, '//*[@id="slideBg"]')))
                     style = slideBg.get_attribute("style")
@@ -2109,34 +2342,28 @@ class TencentCaptchaProvider(CaptchaProvider):
                     final_x, final_y = int(x_offset + x / width_raw * width), int(y_offset + y / height_raw * height)
                     ActionChains(driver).move_to_element_with_offset(slideBg, final_x, final_y).click().perform()
                     time.sleep(0.3)
-                    
+
                 confirm = wait.until(EC.element_to_be_clickable((By.XPATH, '//*[@id="tcStatus"]/div[2]/div[2]/div/div')))
                 logger_adapter.info("提交验证码")
                 time.sleep(0.5)
                 confirm.click()
                 time.sleep(3)
-                
+
                 # 检查是否通过
                 result_elem = wait.until(EC.visibility_of_element_located((By.XPATH, '//*[@id="tcOperation"]')))
                 if result_elem.get_attribute("class") == 'tc-opera pointer show-success':
                     logger_adapter.info("验证码通过 🎉")
                     return
                 else:
-                    logger_adapter.error(f"验证码提交后未通过，匹配坐标可能存在偏移。")
+                    logger_adapter.error("验证码提交后未通过，匹配坐标可能存在偏移。")
                     self._save_captcha_debug_bundle(
                         logger_adapter,
                         stage="submit_failed",
                         retry_count=retry_stats['count'],
-                        extra={
-                            "click_positions": final_click_positions,
-                            "used_fallback": use_fallback,
-                            "best_total_score": best_total_score,
-                        },
+                        extra={"click_positions": final_click_positions},
                     )
                     retry_stats['count'] += 1
-            else:
-                retry_stats['count'] += 1
-            
+
             # 执行提早换图逻辑
             reload_btn = wait.until(EC.element_to_be_clickable((By.XPATH, '//*[@id="reload"]')))
             time.sleep(1)
@@ -2144,7 +2371,7 @@ class TencentCaptchaProvider(CaptchaProvider):
             time.sleep(3)
             logger_adapter.info(f"重新发起验证码挑战 (当前重试: {retry_stats['count']})")
             return self.solve(driver, timeout, retry_stats, logger_adapter)
-            
+
         except TimeoutException:
             logger_adapter.error("获取验证码图片等元素超时")
         except Exception as e:
@@ -2195,321 +2422,6 @@ class TencentCaptchaProvider(CaptchaProvider):
         logger_adapter.info("开始下载验证码图片(2): " + img2_url)
         download_image(img2_url, "sprite.jpg", user_agent=current_ua)
 
-    def _distance(self, point_a, point_b):
-        import math
-
-        return math.dist(point_a, point_b)
-
-    def _compute_binary_shape_score_images(self, sprite_img, spec_img):
-        """针对数字/简单符号补一层二值形状匹配，避免 SIFT 对低纹理目标直接给 0 分"""
-        import cv2
-        import numpy as np
-
-        if sprite_img is None or spec_img is None:
-            return 0.0
-
-        if len(sprite_img.shape) == 3:
-            sprite_img = cv2.cvtColor(sprite_img, cv2.COLOR_BGR2GRAY)
-        if len(spec_img.shape) == 3:
-            spec_img = cv2.cvtColor(spec_img, cv2.COLOR_BGR2GRAY)
-
-        def normalize_mask(img):
-            blurred = cv2.GaussianBlur(img, (3, 3), 0)
-            _, binary = cv2.threshold(
-                blurred,
-                0,
-                255,
-                cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU,
-            )
-            coords = cv2.findNonZero(binary)
-            if coords is None:
-                return None
-
-            x, y, w, h = cv2.boundingRect(coords)
-            crop = binary[y:y + h, x:x + w]
-            if crop.size == 0:
-                return None
-
-            canvas_size = 64
-            usable_size = canvas_size - 8
-            scale = min(usable_size / max(w, 1), usable_size / max(h, 1))
-            resized_w = max(1, int(round(w * scale)))
-            resized_h = max(1, int(round(h * scale)))
-            resized = cv2.resize(crop, (resized_w, resized_h), interpolation=cv2.INTER_AREA)
-
-            canvas = np.zeros((canvas_size, canvas_size), dtype=np.uint8)
-            offset_x = (canvas_size - resized_w) // 2
-            offset_y = (canvas_size - resized_h) // 2
-            canvas[offset_y:offset_y + resized_h, offset_x:offset_x + resized_w] = resized
-            return canvas
-
-        sprite_mask = normalize_mask(sprite_img)
-        spec_mask = normalize_mask(spec_img)
-        if sprite_mask is None or spec_mask is None:
-            return 0.0
-
-        intersection = np.logical_and(sprite_mask > 0, spec_mask > 0).sum()
-        union = np.logical_or(sprite_mask > 0, spec_mask > 0).sum()
-        iou_score = intersection / union if union else 0.0
-
-        contours_1, _ = cv2.findContours(sprite_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        contours_2, _ = cv2.findContours(spec_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        contour_score = 0.0
-        if contours_1 and contours_2:
-            c1 = max(contours_1, key=cv2.contourArea)
-            c2 = max(contours_2, key=cv2.contourArea)
-            try:
-                shape_distance = cv2.matchShapes(c1, c2, cv2.CONTOURS_MATCH_I1, 0.0)
-                contour_score = 1.0 / (1.0 + shape_distance * 8.0)
-            except Exception:
-                contour_score = 0.0
-
-        return max(iou_score, contour_score, (iou_score + contour_score) / 2.0)
-
-    def _compute_binary_shape_score(self, sprite_path, spec_path):
-        import cv2
-
-        sprite_img = cv2.imread(sprite_path, cv2.IMREAD_GRAYSCALE)
-        spec_img = cv2.imread(spec_path, cv2.IMREAD_GRAYSCALE)
-        return self._compute_binary_shape_score_images(sprite_img, spec_img)
-
-    def _measure_foreground_shape(self, image):
-        import cv2
-
-        if image is None:
-            return {
-                "has_foreground": False,
-                "bbox": (0, 0),
-                "bbox_area": 0,
-                "holes": 0,
-                "dark_ratio": 0.0,
-                "edge_ratio": 0.0,
-                "std": 0.0,
-            }
-
-        if len(image.shape) == 3:
-            gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-        else:
-            gray = image.copy()
-
-        blurred = cv2.GaussianBlur(gray, (3, 3), 0)
-        _, binary = cv2.threshold(
-            blurred,
-            0,
-            255,
-            cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU,
-        )
-        coords = cv2.findNonZero(binary)
-        if coords is None:
-            return {
-                "has_foreground": False,
-                "bbox": (0, 0),
-                "bbox_area": 0,
-                "holes": 0,
-                "dark_ratio": float((gray < 180).sum() / gray.size) if gray.size else 0.0,
-                "edge_ratio": 0.0,
-                "std": float(gray.std()) if gray.size else 0.0,
-            }
-
-        x, y, w, h = cv2.boundingRect(coords)
-        bbox_area = w * h
-        contours, hierarchy = cv2.findContours(binary, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
-        holes = 0
-        if hierarchy is not None:
-            for contour_hierarchy in hierarchy[0]:
-                if contour_hierarchy[3] != -1:
-                    holes += 1
-
-        edges = cv2.Canny(gray, 50, 150)
-        return {
-            "has_foreground": True,
-            "bbox": (w, h),
-            "bbox_area": bbox_area,
-            "holes": holes,
-            "dark_ratio": float((gray < 180).sum() / gray.size) if gray.size else 0.0,
-            "edge_ratio": float((edges > 0).sum() / edges.size) if edges.size else 0.0,
-            "std": float(gray.std()) if gray.size else 0.0,
-        }
-
-    def _is_meaningful_candidate_crop(self, image):
-        metrics = self._measure_foreground_shape(image)
-        if not metrics["has_foreground"]:
-            return False
-
-        if metrics["edge_ratio"] < 0.02 and metrics["std"] < 10 and metrics["dark_ratio"] < 0.02:
-            return False
-
-        return True
-
-    def _normalize_ocr_char(self, text):
-        text = text.strip() if text else ""
-        if len(text) != 1:
-            return ""
-
-        ch = text[0]
-        if ch.isdigit() or ('A' <= ch <= 'Z') or ('a' <= ch <= 'z'):
-            return ch
-        if '\u4e00' <= ch <= '\u9fff':
-            return ch
-        return ""
-
-    def _classify_glyph_char(self, image, ocr):
-        import cv2
-
-        if image is None:
-            return "", {}
-
-        if len(image.shape) == 3:
-            gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-        else:
-            gray = image.copy()
-
-        blurred = cv2.GaussianBlur(gray, (3, 3), 0)
-        _, binary = cv2.threshold(
-            blurred,
-            0,
-            255,
-            cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU,
-        )
-        coords = cv2.findNonZero(binary)
-        if coords is not None:
-            x, y, w, h = cv2.boundingRect(coords)
-            padding = 2
-            x = max(0, x - padding)
-            y = max(0, y - padding)
-            w = min(gray.shape[1] - x, w + padding * 2)
-            h = min(gray.shape[0] - y, h + padding * 2)
-            gray = gray[y:y + h, x:x + w]
-            binary = binary[y:y + h, x:x + w]
-
-        variants = {
-            "orig": gray,
-            "th": binary,
-            "inv": 255 - binary,
-            "th_up2": cv2.resize(binary, None, fx=2, fy=2, interpolation=cv2.INTER_NEAREST),
-            "inv_up2": cv2.resize(255 - binary, None, fx=2, fy=2, interpolation=cv2.INTER_NEAREST),
-        }
-
-        variant_texts = {}
-        try:
-            with _inference_lock:
-                for name, variant in variants.items():
-                    success, encoded = cv2.imencode('.png', variant)
-                    if not success:
-                        variant_texts[name] = ""
-                        continue
-                    variant_texts[name] = (ocr.classification(encoded.tobytes()) or "").strip()
-        except Exception:
-            return "", {}
-
-        orig_char = self._normalize_ocr_char(variant_texts.get("orig"))
-        th_char = self._normalize_ocr_char(variant_texts.get("th"))
-        inv_char = self._normalize_ocr_char(variant_texts.get("inv"))
-        th_up_char = self._normalize_ocr_char(variant_texts.get("th_up2"))
-        inv_up_char = self._normalize_ocr_char(variant_texts.get("inv_up2"))
-
-        if th_char and th_char == inv_char and th_char == th_up_char:
-            return th_char, variant_texts
-        if th_char and th_char == inv_char and th_char == inv_up_char:
-            return th_char, variant_texts
-        if orig_char and th_char and orig_char == th_char:
-            return orig_char, variant_texts
-        if orig_char and inv_char and orig_char == inv_char:
-            return orig_char, variant_texts
-
-        return "", variant_texts
-
-    def _is_likely_glyph_text(self, text):
-        return bool(self._normalize_ocr_char(text))
-
-    def _build_sprite_profile(self, sprite_path, ocr):
-        import cv2
-
-        sprite_text = ""
-        raw_texts = {}
-        foreground_metrics = {}
-        try:
-            sprite_img = cv2.imread(sprite_path)
-            foreground_metrics = self._measure_foreground_shape(sprite_img)
-            sprite_text, raw_texts = self._classify_glyph_char(sprite_img, ocr)
-        except Exception:
-            sprite_text = ""
-            raw_texts = {}
-            foreground_metrics = {}
-
-        bbox_w, bbox_h = foreground_metrics.get("bbox", (0, 0))
-        bbox_area = foreground_metrics.get("bbox_area", 0)
-        holes = foreground_metrics.get("holes", 0)
-        size_likely_glyph = (
-            bbox_w > 0
-            and bbox_h > 0
-            and bbox_w <= 36
-            and bbox_h <= 40
-            and bbox_area <= 1400
-            and holes <= 2
-        )
-        return {
-            "ocr_text": sprite_text,
-            "is_glyph": size_likely_glyph,
-            "raw_ocr": raw_texts,
-            "foreground": foreground_metrics,
-        }
-
-    def _compute_glyph_structure_factor(self, sprite_metrics, spec_metrics):
-        sprite_w, sprite_h = sprite_metrics.get("bbox", (0, 0)) if sprite_metrics else (0, 0)
-        spec_w, spec_h = spec_metrics.get("bbox", (0, 0)) if spec_metrics else (0, 0)
-        if sprite_w <= 0 or sprite_h <= 0 or spec_w <= 0 or spec_h <= 0:
-            return 1.0
-
-        sprite_aspect = sprite_w / max(sprite_h, 1)
-        spec_aspect = spec_w / max(spec_h, 1)
-        aspect_similarity = min(sprite_aspect, spec_aspect) / max(sprite_aspect, spec_aspect)
-
-        hole_gap = abs((sprite_metrics or {}).get("holes", 0) - (spec_metrics or {}).get("holes", 0))
-        if hole_gap == 0:
-            hole_factor = 1.0
-        elif hole_gap == 1:
-            hole_factor = 0.72
-        elif hole_gap == 2:
-            hole_factor = 0.45
-        else:
-            hole_factor = 0.22
-
-        return max(0.22, hole_factor * (0.7 + 0.3 * aspect_similarity))
-
-    def _extract_binary_mask(self, image, crop_foreground=False, padding=2):
-        import cv2
-        import numpy as np
-
-        if image is None:
-            return None
-
-        if len(image.shape) == 3:
-            gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-        else:
-            gray = image
-
-        blurred = cv2.GaussianBlur(gray, (3, 3), 0)
-        _, binary = cv2.threshold(
-            blurred,
-            0,
-            255,
-            cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU,
-        )
-
-        if crop_foreground:
-            coords = cv2.findNonZero(binary)
-            if coords is None:
-                return None
-            x, y, w, h = cv2.boundingRect(coords)
-            x = max(0, x - padding)
-            y = max(0, y - padding)
-            w = min(binary.shape[1] - x, w + padding * 2)
-            h = min(binary.shape[0] - y, h + padding * 2)
-            binary = binary[y:y + h, x:x + w]
-
-        return binary if binary.size > 0 else None
-
     def _make_safe_name(self, raw_name):
         import re
 
@@ -2555,494 +2467,6 @@ class TencentCaptchaProvider(CaptchaProvider):
             json.dump(metadata, f, ensure_ascii=False, indent=2)
 
         logger_adapter.info(f"已保存验证码调试样本到 {bundle_dir}")
-
-    def _dedupe_candidates(self, candidates, min_distance=24, top_k=5):
-        deduped_candidates = []
-        for candidate in sorted(candidates, key=lambda item: item["score"], reverse=True):
-            if any(
-                self._distance(candidate["coords"], existing["coords"]) < min_distance
-                for existing in deduped_candidates
-            ):
-                continue
-            deduped_candidates.append(candidate)
-            if len(deduped_candidates) >= top_k:
-                break
-        return deduped_candidates
-
-    def _find_glyph_candidates(self, sprite_path, captcha_path, search_box=None, top_k=5, min_distance=24, padding=0):
-        import cv2
-
-        sprite_img = cv2.imread(sprite_path)
-        captcha_img = cv2.imread(captcha_path)
-        if sprite_img is None or captcha_img is None:
-            return []
-
-        sprite_mask = self._extract_binary_mask(sprite_img, crop_foreground=True, padding=2)
-        if sprite_mask is None:
-            return []
-
-        origin_x, origin_y = 0, 0
-        if search_box is not None:
-            x1, y1, x2, y2 = search_box
-            x1 = max(0, x1 - padding)
-            y1 = max(0, y1 - padding)
-            x2 = min(captcha_img.shape[1], x2 + padding)
-            y2 = min(captcha_img.shape[0], y2 + padding)
-            captcha_view = captcha_img[y1:y2, x1:x2]
-            origin_x, origin_y = x1, y1
-        else:
-            captcha_view = captcha_img
-
-        captcha_mask = self._extract_binary_mask(captcha_view, crop_foreground=False, padding=0)
-        if captcha_mask is None:
-            return []
-
-        if (
-            captcha_mask.shape[0] < sprite_mask.shape[0]
-            or captcha_mask.shape[1] < sprite_mask.shape[1]
-        ):
-            return []
-
-        candidates = []
-        h_s, w_s = sprite_mask.shape
-        for angle in [-12, 0, 12]:
-            if angle != 0:
-                matrix = cv2.getRotationMatrix2D((w_s // 2, h_s // 2), angle, 1.0)
-                rotated_mask = cv2.warpAffine(
-                    sprite_mask,
-                    matrix,
-                    (w_s, h_s),
-                    flags=cv2.INTER_LINEAR,
-                    borderMode=cv2.BORDER_CONSTANT,
-                    borderValue=0,
-                )
-            else:
-                rotated_mask = sprite_mask
-
-            if (
-                captcha_mask.shape[0] < rotated_mask.shape[0]
-                or captcha_mask.shape[1] < rotated_mask.shape[1]
-            ):
-                continue
-
-            res = cv2.matchTemplate(captcha_mask, rotated_mask, cv2.TM_CCOEFF_NORMED)
-            res_work = res.copy()
-            for _ in range(top_k):
-                _, max_val, _, max_loc = cv2.minMaxLoc(res_work)
-                if max_val <= 0:
-                    break
-
-                center_x = origin_x + max_loc[0] + rotated_mask.shape[1] // 2
-                center_y = origin_y + max_loc[1] + rotated_mask.shape[0] // 2
-                candidates.append({
-                    "pos": f"{center_x},{center_y}",
-                    "coords": (center_x, center_y),
-                    "score": float(max_val),
-                    "angle": angle,
-                })
-
-                left = max(0, max_loc[0] - min_distance)
-                top = max(0, max_loc[1] - min_distance)
-                right = min(res_work.shape[1], max_loc[0] + rotated_mask.shape[1] + min_distance)
-                bottom = min(res_work.shape[0], max_loc[1] + rotated_mask.shape[0] + min_distance)
-                res_work[top:bottom, left:right] = -1.0
-
-        return self._dedupe_candidates(candidates, min_distance=min_distance, top_k=top_k)
-
-    def _find_component_candidates(self, sprite_path, captcha_path, search_box=None, top_k=5, min_distance=24, padding=0, target_profile=None):
-        import cv2
-
-        ocr, _ = get_shared_ocr_models()
-        sprite_img = cv2.imread(sprite_path)
-        captcha_img = cv2.imread(captcha_path)
-        if sprite_img is None or captcha_img is None:
-            return []
-
-        gray_sprite = cv2.cvtColor(sprite_img, cv2.COLOR_BGR2GRAY)
-        _, sprite_binary = cv2.threshold(gray_sprite, 240, 255, cv2.THRESH_BINARY_INV)
-        sprite_coords = cv2.findNonZero(sprite_binary)
-        if sprite_coords is not None:
-            _, _, sprite_w, sprite_h = cv2.boundingRect(sprite_coords)
-        else:
-            sprite_h, sprite_w = sprite_img.shape[:2]
-
-        sprite_foreground = (target_profile or {}).get("foreground", {})
-        if target_profile and target_profile.get("is_glyph"):
-            sprite_w, sprite_h = sprite_foreground.get("bbox", (sprite_w, sprite_h))
-            bbox_area = max(1, sprite_foreground.get("bbox_area", sprite_w * sprite_h))
-            min_bbox_area = max(180, int(bbox_area * 0.18))
-            max_bbox_area = max(min_bbox_area + 1, int(bbox_area * 6.0))
-            crop_padding = 4 if search_box is None else 2
-            thresholds = [24, 32, 40, 48, 60, 72, 96]
-        else:
-            bbox_area = max(1, sprite_w * sprite_h)
-            min_bbox_area = max(180, int(bbox_area * 0.2))
-            max_bbox_area = max(min_bbox_area + 1, int(bbox_area * 6.0))
-            crop_padding = 4 if search_box is None else 2
-            thresholds = [96]
-
-        origin_x, origin_y = 0, 0
-        if search_box is not None:
-            x1, y1, x2, y2 = search_box
-            x1 = max(0, x1 - padding)
-            y1 = max(0, y1 - padding)
-            x2 = min(captcha_img.shape[1], x2 + padding)
-            y2 = min(captcha_img.shape[0], y2 + padding)
-            captcha_view = captcha_img[y1:y2, x1:x2]
-            origin_x, origin_y = x1, y1
-        else:
-            captcha_view = captcha_img
-
-        if captcha_view.size == 0:
-            return []
-
-        gray_view = cv2.cvtColor(captcha_view, cv2.COLOR_BGR2GRAY)
-
-        candidates = []
-        for threshold in thresholds:
-            _, dark_mask = cv2.threshold(gray_view, threshold, 255, cv2.THRESH_BINARY_INV)
-            dark_mask = cv2.medianBlur(dark_mask, 3)
-
-            num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(dark_mask, 8)
-            for i in range(1, num_labels):
-                x, y, w, h, area = stats[i]
-                current_bbox_area = w * h
-                if area < 80 or w < 18 or h < 18:
-                    continue
-                if current_bbox_area < min_bbox_area or current_bbox_area > max_bbox_area:
-                    continue
-
-                left = max(0, x - crop_padding)
-                top = max(0, y - crop_padding)
-                right = min(captcha_view.shape[1], x + w + crop_padding)
-                bottom = min(captcha_view.shape[0], y + h + crop_padding)
-                component_crop = captcha_view[top:bottom, left:right]
-                if component_crop.size == 0:
-                    continue
-
-                score, is_semantic = self._compute_score_from_images(
-                    sprite_img,
-                    component_crop,
-                    ocr,
-                    sprite_profile=target_profile,
-                )
-                if score <= 0:
-                    continue
-
-                component_metrics = self._measure_foreground_shape(component_crop)
-                compare_w, compare_h = component_metrics.get("bbox", (w, h))
-                compare_area = max(1, component_metrics.get("bbox_area", current_bbox_area))
-                width_similarity = min(compare_w, sprite_w) / max(compare_w, sprite_w)
-                height_similarity = min(compare_h, sprite_h) / max(compare_h, sprite_h)
-                area_similarity = min(compare_area, bbox_area) / max(compare_area, bbox_area)
-                if not is_semantic:
-                    if target_profile and target_profile.get("is_glyph"):
-                        size_factor = max(
-                            0.65,
-                            0.4 * ((width_similarity + height_similarity) / 2.0)
-                            + 0.6 * (area_similarity ** 0.25),
-                        )
-                    else:
-                        size_factor = max(0.35, 0.6 * ((width_similarity + height_similarity) / 2.0) + 0.4 * area_similarity)
-                    score *= size_factor
-
-                center_x = origin_x + x + w // 2
-                center_y = origin_y + y + h // 2
-                candidates.append({
-                    "pos": f"{center_x},{center_y}",
-                    "coords": (center_x, center_y),
-                    "score": float(score),
-                    "source": "component",
-                    "semantic": is_semantic,
-                })
-
-        return self._dedupe_candidates(candidates, min_distance=min_distance, top_k=top_k)
-
-    def _find_edge_template_candidates(self, sprite_path, captcha_path, search_box=None, top_k=5, min_distance=24, padding=0):
-        import cv2
-        import numpy as np
-        
-        sprite_img = cv2.imread(sprite_path)
-        captcha_img = cv2.imread(captcha_path)
-        if sprite_img is None or captcha_img is None:
-            return []
-            
-        # 1. 动态过滤白底（提取真实图标部分）
-        gray_sprite = cv2.cvtColor(sprite_img, cv2.COLOR_BGR2GRAY)
-        # 腾讯图块白底通常很亮，提取非白色的前景部分
-        _, binary = cv2.threshold(gray_sprite, 240, 255, cv2.THRESH_BINARY_INV)
-        coords = cv2.findNonZero(binary)
-        if coords is not None:
-            x, y, w, h = cv2.boundingRect(coords)
-            x = max(0, x - 2)
-            y = max(0, y - 2)
-            w = min(sprite_img.shape[1] - x, w + 4)
-            h = min(sprite_img.shape[0] - y, h + 4)
-            sprite_icon = sprite_img[y:y+h, x:x+w]
-        else:
-            sprite_icon = sprite_img
-            
-        sprite_gray = cv2.cvtColor(sprite_icon, cv2.COLOR_BGR2GRAY)
-
-        origin_x, origin_y = 0, 0
-        if search_box is not None:
-            x1, y1, x2, y2 = search_box
-            x1 = max(0, x1 - padding)
-            y1 = max(0, y1 - padding)
-            x2 = min(captcha_img.shape[1], x2 + padding)
-            y2 = min(captcha_img.shape[0], y2 + padding)
-            captcha_view = captcha_img[y1:y2, x1:x2]
-            origin_x, origin_y = x1, y1
-        else:
-            captcha_view = captcha_img
-
-        if captcha_view.size == 0:
-            return []
-
-        captcha_gray = cv2.cvtColor(captcha_view, cv2.COLOR_BGR2GRAY)
-        
-        # 2. 提取 Canny 轮廓
-        sprite_canny = cv2.Canny(sprite_gray, 50, 150)
-        captcha_canny = cv2.Canny(captcha_gray, 50, 150)
-
-        if (
-            captcha_canny.shape[0] < sprite_canny.shape[0]
-            or captcha_canny.shape[1] < sprite_canny.shape[1]
-        ):
-            return []
-
-        h_s, w_s = sprite_canny.shape
-        candidates = []
-        
-        # 3. 施加多重微弱旋转抵御歪斜
-        for angle in [-15, 0, 15]:
-            if angle != 0:
-                M = cv2.getRotationMatrix2D((w_s//2, h_s//2), angle, 1.0)
-                rotated_canny = cv2.warpAffine(sprite_canny, M, (w_s, h_s), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
-            else:
-                rotated_canny = sprite_canny
-
-            if (
-                captcha_canny.shape[0] < rotated_canny.shape[0]
-                or captcha_canny.shape[1] < rotated_canny.shape[1]
-            ):
-                continue
-
-            res = cv2.matchTemplate(captcha_canny, rotated_canny, cv2.TM_CCOEFF_NORMED)
-            res_work = res.copy()
-
-            for _ in range(top_k):
-                _, max_val, _, max_loc = cv2.minMaxLoc(res_work)
-                if max_val <= 0:
-                    break
-
-                center_x = origin_x + max_loc[0] + rotated_canny.shape[1] // 2
-                center_y = origin_y + max_loc[1] + rotated_canny.shape[0] // 2
-                candidates.append({
-                    "pos": f"{center_x},{center_y}",
-                    "coords": (center_x, center_y),
-                    "score": float(max_val),
-                    "angle": angle,
-                })
-
-                left = max(0, max_loc[0] - min_distance)
-                top = max(0, max_loc[1] - min_distance)
-                right = min(res_work.shape[1], max_loc[0] + rotated_canny.shape[1] + min_distance)
-                bottom = min(res_work.shape[0], max_loc[1] + rotated_canny.shape[0] + min_distance)
-                res_work[top:bottom, left:right] = -1.0
-
-        return self._dedupe_candidates(candidates, min_distance=min_distance, top_k=top_k)
-
-    def _find_template_candidates(self, sprite_path, captcha_path, search_box=None, top_k=5, min_distance=24, padding=0, target_profile=None):
-        """返回模板匹配候选点，用于局部精修和全图降级搜索"""
-        candidates = self._find_component_candidates(
-            sprite_path,
-            captcha_path,
-            search_box=search_box,
-            top_k=top_k,
-            min_distance=min_distance,
-            padding=padding,
-            target_profile=target_profile,
-        )
-
-        if target_profile and target_profile.get("is_glyph"):
-            candidates.extend(
-                self._find_glyph_candidates(
-                    sprite_path,
-                    captcha_path,
-                    search_box=search_box,
-                    top_k=top_k,
-                    min_distance=min_distance,
-                    padding=padding,
-                )
-            )
-        else:
-            candidates.extend(
-                self._find_edge_template_candidates(
-                    sprite_path,
-                    captcha_path,
-                    search_box=search_box,
-                    top_k=top_k,
-                    min_distance=min_distance,
-                    padding=padding,
-                )
-            )
-
-        return self._dedupe_candidates(candidates, min_distance=min_distance, top_k=top_k)
-
-    def _find_sprite_by_template(self, sprite_path, captcha_path, search_box=None, padding=0, target_profile=None):
-        """当目标检测由于背景干扰失败时，采用 Canny 边缘及多角度模板匹配进行搜索"""
-        candidates = self._find_template_candidates(
-            sprite_path,
-            captcha_path,
-            search_box=search_box,
-            top_k=1,
-            min_distance=24,
-            padding=padding,
-            target_profile=target_profile,
-        )
-        if not candidates:
-            return None, 0.0
-        return candidates[0]["pos"], candidates[0]["score"]
-
-    def _select_best_candidate_combo(self, candidate_groups, min_distance=24):
-        import itertools
-
-        if not candidate_groups or any(not candidates for candidates in candidate_groups):
-            return [], 0.0
-
-        best_combo = None
-        best_total_score = -1.0
-
-        for combo in itertools.product(*candidate_groups):
-            coords = [candidate["coords"] for candidate in combo]
-            has_overlap = False
-            for i in range(len(coords)):
-                for j in range(i + 1, len(coords)):
-                    if self._distance(coords[i], coords[j]) < min_distance:
-                        has_overlap = True
-                        break
-                if has_overlap:
-                    break
-            if has_overlap:
-                continue
-
-            total_score = sum(candidate["score"] for candidate in combo)
-            if total_score > best_total_score:
-                best_total_score = total_score
-                best_combo = combo
-
-        if best_combo is None:
-            return [], 0.0
-
-        return list(best_combo), best_total_score
-
-    def _compute_score_from_images(self, sprite_img, spec_img, ocr, sprite_profile=None):
-        """混合评分器：OCR 语义相似度 + SIFT 几何一致性内点评分"""
-        import cv2
-        import numpy as np
-        
-        shape_score = self._compute_binary_shape_score_images(sprite_img, spec_img)
-        sprite_foreground = (sprite_profile or {}).get("foreground", {})
-        spec_foreground = self._measure_foreground_shape(spec_img)
-        sprite_char = ""
-        if sprite_profile:
-            sprite_char = (sprite_profile.get("ocr_text") or "").strip()
-        is_glyph_target = sprite_profile.get("is_glyph", False) if sprite_profile else False
-        spec_char = ""
-        glyph_structure_factor = 1.0
-        if is_glyph_target:
-            glyph_structure_factor = self._compute_glyph_structure_factor(
-                sprite_foreground,
-                spec_foreground,
-            )
-            shape_score *= glyph_structure_factor
-        
-        # 1. OCR 语义比对 (最高优先级，用于解决汉字和数字)
-        try:
-            if not sprite_char:
-                sprite_char, _ = self._classify_glyph_char(sprite_img, ocr)
-                is_glyph_target = bool(sprite_char)
-            if is_glyph_target:
-                spec_char, _ = self._classify_glyph_char(spec_img, ocr)
-            
-            if is_glyph_target:
-                if len(sprite_char) > 0 and len(spec_char) > 0 and sprite_char == spec_char:
-                    threshold = 0.45 if sprite_char in ["0", "1"] else 0.35
-                    if shape_score >= threshold:
-                        return 75.0 + shape_score * 25.0, True
-                    return 60.0 + shape_score * 10.0, True
-                if len(sprite_char) > 0 and len(spec_char) > 0 and sprite_char != spec_char:
-                    return shape_score * 1.5, False
-        except Exception:
-            pass
-
-        # 1.5 字形目标优先依赖形状，不再强行交给 SIFT
-        if is_glyph_target:
-            if shape_score >= 0.75:
-                return shape_score * 28.0, False
-            if shape_score >= 0.55:
-                return shape_score * 16.0, False
-            return shape_score * 4.0, False
-
-        # 非字形目标的纯形状兜底，避免极少特征点时全盘 0 分
-        if shape_score >= 0.55:
-            return shape_score * 20.0, False
-
-        # 2. SIFT + RANSAC 单应性几何校验 (用于解决无规则图形和图标)
-        if sprite_img is None or spec_img is None:
-            return 0.0, False
-
-        img1 = cv2.cvtColor(sprite_img, cv2.COLOR_BGR2GRAY) if len(sprite_img.shape) == 3 else sprite_img
-        img2 = cv2.cvtColor(spec_img, cv2.COLOR_BGR2GRAY) if len(spec_img.shape) == 3 else spec_img
-        
-        if img1 is None or img2 is None:
-            return 0.0, False
-            
-        sift = cv2.SIFT_create(nfeatures=500, contrastThreshold=0.02, edgeThreshold=15)
-        kp1, des1 = sift.detectAndCompute(img1, None)
-        kp2, des2 = sift.detectAndCompute(img2, None)
-        
-        if des1 is None or des2 is None or len(kp1) < 4 or len(kp2) < 4:
-            return 0.0, False
-            
-        bf = cv2.BFMatcher()
-        matches = bf.knnMatch(des1, des2, k=2)
-        
-        good = []
-        for m_n in matches:
-            if len(m_n) == 2:
-                m, n = m_n
-                if m.distance < 0.8 * n.distance:
-                    good.append(m)
-                    
-        # 当至少有 4 个好匹配点时，才能构成平面几何校验
-        if len(good) >= 4:
-            src_pts = np.float32([kp1[m.queryIdx].pt for m in good]).reshape(-1, 1, 2)
-            dst_pts = np.float32([kp2[m.trainIdx].pt for m in good]).reshape(-1, 1, 2)
-            
-            try:
-                # 使用 RANSAC 进行单应性空间一致校验
-                M, mask = cv2.findHomography(src_pts, dst_pts, cv2.RANSAC, 5.0)
-                if mask is not None:
-                    inliers = np.sum(mask)
-                    # 每 1 个合规内点计 1 分，满 4 个就能突破提早刷新底线
-                    return float(inliers), False
-            except Exception:
-                pass
-                
-        # 低保得分（如果只有可怜的特征点，且无法构成面）。避免遇到极少特征点的时候全盘 0 分。
-        if len(des1) > 0:
-            return max(len(good) / len(des1), shape_score * 8.0), False
-            
-        return shape_score * 5.0, False
-
-    def _compute_score(self, sprite_path, spec_path, ocr, sprite_profile=None):
-        import cv2
-
-        sprite_img = cv2.imread(sprite_path)
-        spec_img = cv2.imread(spec_path)
-        return self._compute_score_from_images(sprite_img, spec_img, ocr, sprite_profile=sprite_profile)
 
 
 class CaptchaFactory:
@@ -3090,6 +2514,136 @@ def dismiss_modal_confirm(driver, timeout):
             return False
 
 
+def _find_cap_widget_info(driver):
+    """定位 cap-widget，返回位置、状态、是否可 solve。找不到则返回 None。"""
+    return driver.execute_script("""
+        const walk = (root) => {
+            if (!root) return null;
+            const direct = root.querySelector && root.querySelector('cap-widget');
+            if (direct) return direct;
+            const all = root.querySelectorAll ? root.querySelectorAll('*') : [];
+            for (const el of all) {
+                if (el.tagName && el.tagName.toLowerCase() === 'cap-widget') return el;
+                if (el.shadowRoot) {
+                    const inner = walk(el.shadowRoot);
+                    if (inner) return inner;
+                }
+            }
+            return null;
+        };
+        let w = walk(document);
+        if (!w) {
+            for (const fr of document.querySelectorAll('iframe')) {
+                try { w = walk(fr.contentDocument); if (w) break; } catch (e) {}
+            }
+        }
+        if (!w) return null;
+        const r = w.getBoundingClientRect();
+        let box = null;
+        try {
+            const sr = w.shadowRoot;
+            const cb = sr && (sr.querySelector('[part="checkbox"]') || sr.querySelector('.checkbox'));
+            if (cb) {
+                const br = cb.getBoundingClientRect();
+                if (br.width > 4 && br.height > 4) box = {x: br.x + br.width/2, y: br.y + br.height/2};
+            }
+        } catch (e) {}
+        return {
+            state: w.getAttribute('data-state') || '',
+            hasSolve: typeof w.solve === 'function',
+            token: w.token || w.tokenValue || null,
+            x: (box ? box.x : r.x + Math.min(22, Math.max(8, r.width/2))),
+            y: (box ? box.y : r.y + r.height/2),
+            width: r.width,
+            height: r.height
+        };
+    """)
+
+
+def _cap_cdp_click(driver, x, y):
+    """用 Chrome DevTools 鼠标事件点击，比 element.click() 更接近真人。"""
+    for etype in ("mouseMoved", "mousePressed", "mouseReleased"):
+        params = {"type": etype, "x": float(x), "y": float(y)}
+        if etype != "mouseMoved":
+            params.update({"button": "left", "clickCount": 1})
+        driver.execute_cdp_cmd("Input.dispatchMouseEvent", params)
+        time.sleep(0.04)
+
+
+def click_cap_verify(driver, logger_adapter=None):
+    """触发 Cap 人机验证：优先调用 cap-widget.solve()，否则用 CDP 点击复选框。
+
+    雨云 2026-11-27 起改用 Cap。干净模式不再解腾讯点选码，但 widget 仍需被触发后
+    才会开始 PoW。单纯对「点击验证」文字节点 el.click() 不会启动校验。
+    """
+    log = (logger_adapter.info if logger_adapter else logger.info)
+    warn = (logger_adapter.warning if logger_adapter else logger.warning)
+
+    try:
+        info = _find_cap_widget_info(driver)
+    except Exception as exc:
+        (logger_adapter.debug if logger_adapter else logger.debug)(f"查找 Cap widget 失败: {exc}")
+        return False
+    if not info:
+        return False
+
+    if info.get("token") or info.get("state") in ("done", "verified", "success"):
+        log(f"Cap 人机验证已完成 state={info.get('state')}")
+        return True
+
+    # 1) 调用官方 API，不依赖点击事件是否 isTrusted
+    if info.get("hasSolve"):
+        try:
+            driver.set_script_timeout(50)
+            result = driver.execute_async_script("""
+                const done = arguments[0];
+                const find = (root) => {
+                    if (!root) return null;
+                    const w = root.querySelector && root.querySelector('cap-widget');
+                    if (w) return w;
+                    const all = root.querySelectorAll ? root.querySelectorAll('*') : [];
+                    for (const el of all) {
+                        if (el.shadowRoot) {
+                            const inner = find(el.shadowRoot);
+                            if (inner) return inner;
+                        }
+                    }
+                    return null;
+                };
+                const w = find(document) || document.querySelector('cap-widget');
+                if (!w || typeof w.solve !== 'function') { done({ok:false, err:'no-solve'}); return; }
+                const timer = setTimeout(() => done({ok:false, err:'timeout', state: w.getAttribute('data-state')}), 45000);
+                Promise.resolve(w.solve()).then((r) => {
+                    clearTimeout(timer);
+                    done({ok:true, token: (r && r.token) || w.token || w.tokenValue || null,
+                          state: w.getAttribute('data-state')});
+                }).catch((e) => {
+                    clearTimeout(timer);
+                    done({ok:false, err: String((e && e.message) || e), state: w.getAttribute('data-state')});
+                });
+            """)
+            if result and result.get("ok"):
+                log(f"Cap widget.solve() 成功 state={result.get('state')}")
+                return True
+            warn(f"Cap widget.solve() 未完成: {result}")
+        except Exception as exc:
+            warn(f"Cap widget.solve() 调用失败: {exc}")
+
+    # 2) 真实鼠标点复选框
+    try:
+        _cap_cdp_click(driver, info["x"], info["y"])
+        log(f"已用 CDP 点击 Cap widget ({info['x']:.0f},{info['y']:.0f}) state={info.get('state')}")
+        time.sleep(1.5)
+        after = _find_cap_widget_info(driver) or {}
+        if after.get("token") or after.get("state") in ("done", "verified", "success", "verifying"):
+            log(f"Cap 点击后状态: {after.get('state')}")
+            return True
+        return True
+    except Exception as exc:
+        warn(f"CDP 点击 Cap 失败: {exc}")
+        return False
+
+
 def wait_captcha_or_modal(driver, timeout):
     modules = import_selenium_modules()
     WebDriverWait = modules['WebDriverWait']
@@ -3120,8 +2674,54 @@ def wait_captcha_or_modal(driver, timeout):
                 return "captcha"
         except Exception:
             pass
+        if click_cap_verify(driver):
+            return "cap"
         time.sleep(0.3)
     return "none"
+
+
+def escape_log_text(text):
+    """把换行/制表符转义成字面量，页面多行文案进日志时保持单行且保留换行信息。"""
+    return text.replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+
+
+def pick_reward_button(driver, choice, timeout, logger_adapter):
+    """在签到弹窗里按 DAILY_REWARD 选择奖励按钮，返回 (按钮, 是否命中配置文案)。
+
+    找不到配置的文案时回退到第一个按钮，避免前端再改文案就整段漏签。
+    """
+    modules = import_selenium_modules()
+    By = modules['By']
+    EC = modules['EC']
+    WebDriverWait = modules['WebDriverWait']
+    import re
+
+    wait = WebDriverWait(driver, timeout)
+    # 等按钮可见再读文案：弹窗已插入 DOM 但尚未显示时文案为空，会被误判为不匹配
+    buttons = wait.until(
+        EC.visibility_of_all_elements_located((By.CSS_SELECTOR, "button.daily-check-in__reward"))
+    )
+    if not buttons:
+        return None, False
+
+    keywords = DAILY_REWARD_CHOICES.get(choice) or DAILY_REWARD_CHOICES["points"]
+    for btn in buttons:
+        try:
+            text = re.sub(r"\s+", "", btn.text or "")
+        except Exception:
+            continue
+        if any(k in text for k in keywords):
+            return wait.until(EC.element_to_be_clickable(btn)), True
+
+    first_text = ""
+    try:
+        first_text = buttons[0].text.strip()
+    except Exception:
+        pass
+    logger_adapter.warning(
+        f"签到弹窗里没有匹配 {'/'.join(keywords)} 的奖励，回退到第一个按钮（{escape_log_text(first_text)}）"
+    )
+    return wait.until(EC.element_to_be_clickable(buttons[0])), False
 
 
 def save_cookies(driver, account_id):
@@ -3146,6 +2746,98 @@ def save_cookies(driver, account_id):
         logger.warning(f"保存 Cookie 失败: {e}")
 
 
+def diagnose_page_load_failure(driver, proxy=None):
+    """页面加载超时时记录诊断信息，便于区分网络波动/服务端慢/页面资源卡住"""
+    # requests/json 非模块级导入，函数内显式导入，避免诊断流程自身报 NameError 失效
+    import json
+    import requests
+    # 浏览器状态：看 driver 卡在哪一步
+    try:
+        cur_url = driver.current_url or "(空)"
+        title = driver.title or "(空)"
+        ready_state = driver.execute_script("return document.readyState") or "unknown"
+        page_len = len(driver.page_source or "")
+        logger.warning(f"[诊断] 浏览器状态: URL={cur_url}, title={title}, readyState={ready_state}, page_source={page_len} 字符")
+    except Exception as diag_e:
+        logger.warning(f"[诊断] 无法获取浏览器状态: {diag_e}")
+    # 服务端连通性：走相同代理探测，看雨云是否可达、多快响应
+    try:
+        proxies = {"http": proxy, "https": proxy} if proxy else None
+        r = requests.get("https://app.rainyun.com/", timeout=8, allow_redirects=False, proxies=proxies)
+        logger.warning(f"[诊断] 服务端探测: GET app.rainyun.com → {r.status_code}, 耗时 {r.elapsed.total_seconds():.2f}s")
+    except Exception as diag_e:
+        logger.warning(f"[诊断] 服务端探测失败: {str(diag_e)[:200]}")
+    # Chrome 性能日志：提取卡住期间的网络请求时间线，定位是 DNS/TTFB/资源下载哪个环节卡住
+    try:
+        entries = driver.get_log("performance")
+        slow_or_failed = []
+        for entry in entries:
+            try:
+                msg = json.loads(entry["message"])["message"]
+                method = msg.get("method", "")
+                params = msg.get("params", {})
+                # 只记录关键事件：请求失败、响应慢、主文档请求
+                if method == "Network.loadingFailed":
+                    url = params.get("requestId", "")[:120]
+                    err = params.get("errorText", "unknown")
+                    slow_or_failed.append(f"FAIL {url} ({err})")
+                elif method == "Network.responseReceived":
+                    resp = params.get("response", {})
+                    url = resp.get("url", "")[:120]
+                    mime = resp.get("mimeType", "")
+                    # 只关注主文档和慢响应，跳过图片/css 等小资源
+                    if mime.startswith("text/html") or "rainyun" in url:
+                        timing = resp.get("timing", {})
+                        ttfb_ms = timing.get("receiveHeadersEnd", 0) - timing.get("sendStart", 0)
+                        if ttfb_ms > 1000:  # TTFB 超过 1 秒标记为慢
+                            slow_or_failed.append(f"SLOW {url} TTFB={ttfb_ms:.0f}ms ({mime})")
+                        else:
+                            slow_or_failed.append(f"OK {url} TTFB={ttfb_ms:.0f}ms ({mime})")
+            except Exception:
+                continue
+        if slow_or_failed:
+            logger.warning(f"[诊断] 性能日志({len(slow_or_failed)} 条关键请求):")
+            for line in slow_or_failed[:20]:  # 最多输出 20 条避免日志过长
+                logger.warning(f"  {line}")
+        else:
+            logger.warning("[诊断] 性能日志: 无关键请求记录")
+    except Exception as diag_e:
+        logger.warning(f"[诊断] 无法获取性能日志: {diag_e}")
+
+
+def safe_get(driver, url):
+    """
+    带容错的主文档跳转。
+    page_load_timeout 触发后先 window.stop()，再检查页面实际状态：
+    主文档已加载（readyState interactive/complete 且源码长度正常）则继续流程，
+    避免「页面卡住」的假失败；确实没加载出来才原样抛 TimeoutException 走失败处理。
+    :return: True 页面可用（含超时后抢救成功）
+    """
+    modules = import_selenium_modules()
+    TimeoutException = modules['TimeoutException']
+    try:
+        driver.get(url)
+        return True
+    except TimeoutException:
+        logger.warning(f"页面加载超时（{url}），停止加载并检查页面实际状态...")
+        try:
+            driver.execute_script("window.stop();")
+        except Exception:
+            pass
+        time.sleep(1)
+        # 浏览器连查询都响应不了 = 真卡死，此处会抛异常向上传播
+        ready_state = driver.execute_script("return document.readyState") or "unknown"
+        page_len = len(driver.page_source or "")
+        if ready_state in ("interactive", "complete") and page_len > 500:
+            logger.warning(
+                f"超时但主文档已就绪（readyState={ready_state}, {page_len} 字符），"
+                "忽略未完成的慢子资源，继续流程"
+            )
+            return True
+        logger.error(f"超时且页面未加载出来（readyState={ready_state}, 源码仅 {page_len} 字符）")
+        raise
+
+
 def load_cookies(driver, account_id):
     """加载账号 Cookie 到浏览器，返回是否成功加载"""
     import json
@@ -3166,7 +2858,7 @@ def load_cookies(driver, account_id):
             cookies = json.load(f)
             
         # 必须先访问域名才能设置 Cookie
-        driver.get("https://app.rainyun.com/")
+        safe_get(driver, "https://app.rainyun.com/")
         time.sleep(1)
         
         for cookie in cookies:
@@ -3181,12 +2873,25 @@ def load_cookies(driver, account_id):
         logger.info(f"已加载本地 Cookie")
         return True
     except Exception as e:
+        # 代理异常（ERR_PROXY_CONNECTION_FAILED、ERR_CONNECTION_RESET、renderer 超时等）
+        # 会抛 WebDriverException，需要向上传播以便调用方区分"代理失败"和"Cookie 文件缺失"
+        error_msg = str(e)
+        if any(kw in error_msg for kw in (
+            "ERR_PROXY", "ERR_INTERNET_DISCONNECTED", "ERR_NAME_NOT_RESOLVED",
+            "ERR_CONNECTION", "ERR_TIMED_OUT", "Timed out receiving message from renderer"
+        )):
+            logger.warning(f"加载 Cookie 时页面连接失败: {e}")
+            raise
         logger.warning(f"加载 Cookie 失败: {e}")
         return False
 
 
-def run_checkin(account_user=None, account_pwd=None):
-    """执行签到任务"""
+def run_checkin(account_user=None, account_pwd=None, reuse_proxy=None, failed_proxies=None):
+    """执行签到任务
+
+    :param failed_proxies: 本轮重试内已失败过的代理集合（"ip:port" 字符串），
+                            重新抓取代理时跳过这些 IP，避免反复命中同一个慢代理。
+    """
     # 导入Selenium模块
     modules = import_selenium_modules()
     webdriver = modules['webdriver']
@@ -3198,6 +2903,7 @@ def run_checkin(account_user=None, account_pwd=None):
     EC = modules['EC']
     WebDriverWait = modules['WebDriverWait']
     TimeoutException = modules['TimeoutException']
+    WebDriverException = modules['WebDriverException']
     import subprocess
     
     current_user = account_user or user
@@ -3215,13 +2921,14 @@ def run_checkin(account_user=None, account_pwd=None):
     # 使用 Adapter 替换原有的 logger
     logger_adapter = PrefixAdapter(logger, {'prefix': masked_user})
     
+    proxy = None  # 提前初始化，确保异常处理中可安全引用
     try:
         logger_adapter.info(f"开始执行签到任务...")
         
         # 获取代理IP（每个账号单独获取）
-        proxy = None
         proxy_api_url = os.getenv("PROXY_API_URL", "").strip()
         if proxy_api_url:
+            # 优先使用配置的代理接口（付费/自建）
             proxy = get_proxy_ip()
             if proxy:
                 # 验证代理可用性
@@ -3232,126 +2939,442 @@ def run_checkin(account_user=None, account_pwd=None):
                     proxy = None
             else:
                 logger_adapter.warning("获取代理失败，将使用本地IP继续")
+        elif check_rainyun_blocked():
+            # 实时探测 app.rainyun.com 可达性：雨云的海外 IP 拦截策略是动态的，
+            # 可能间歇性放开或收紧，因此不按环境硬编码，统一以探测结果决定是否走代理。
+            # 被拦截时自动抓取国内免费代理绕过（覆盖 GitHub Actions、海外 VPS、Docker 等）。
+            # 重试时优先复用上次的代理：换 IP 会导致服务器 Cookie 失效，
+            # 进而被迫走密码登录，而慢代理下密码登录容易超时失败。
+            if reuse_proxy:
+                if validate_proxy(reuse_proxy):
+                    proxy = reuse_proxy
+                    logger_adapter.info(f"复用上次代理: {proxy}（避免换 IP 导致 Cookie 失效）")
+                else:
+                    logger_adapter.warning(f"上次代理 {reuse_proxy} 已失效，重新抓取国内代理")
+                    proxy = get_freeproxy_ip(exclude_ips=failed_proxies)
+            else:
+                proxy = get_freeproxy_ip(exclude_ips=failed_proxies)
+            if proxy:
+                logger_adapter.info(f"国内代理 {proxy} 已就绪，用于绕过海外 IP 拦截")
+            else:
+                logger_adapter.warning("未获取到可用国内代理，直连可能被拒绝连接")
         
         logger_adapter.info("初始化 Selenium（账号专属配置）")
         driver = init_selenium(current_user, proxy=proxy)
         apply_browser_timezone(driver)
         
-        # 过 Selenium 检测
-        with open("stealth.min.js", mode="r") as f:
-            js = f.read()
-        driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {
-            "source": js
-        })
-        
-        # 注入浏览器指纹随机化脚本（基于账号生成确定性指纹）
-        fingerprint_js = generate_fingerprint_script(current_user)
-        driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {
-            "source": fingerprint_js
-        })
-        logger_adapter.info("已注入浏览器指纹脚本（账号专属指纹）")
+        clean_browser = os.getenv("CLEAN_BROWSER", "true").lower() != "false"
+        if clean_browser:
+            # Cap 会把 stealth/指纹篡改当成自动化：干净模式不注入这些脚本，
+            # 只清理 ChromeDriver 注入的 cdc_ / $cdc_ 标记（Cap 会扫描这些全局变量）
+            cleanup_js = """
+            (function () {
+              function clean() {
+                try {
+                  Object.keys(window).forEach(function (k) {
+                    if (k.indexOf('cdc_') === 0 || k.indexOf('$cdc_') === 0) {
+                      try { delete window[k]; } catch (e) {}
+                    }
+                  });
+                } catch (e) {}
+                try {
+                  Object.keys(document).forEach(function (k) {
+                    if (k.indexOf('cdc_') === 0 || k.indexOf('$cdc_') === 0) {
+                      try { delete document[k]; } catch (e) {}
+                    }
+                  });
+                } catch (e) {}
+              }
+              clean();
+              setTimeout(clean, 0);
+              setTimeout(clean, 100);
+              setInterval(clean, 500);
+              document.addEventListener('DOMContentLoaded', clean);
+            })();
+            """
+            driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source": cleanup_js})
+            logger_adapter.info("干净浏览器模式：跳过 stealth/指纹脚本，清理 cdc_ 标记")
+        else:
+            # 过 Selenium 检测
+            with open("stealth.min.js", mode="r") as f:
+                js = f.read()
+            driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {
+                "source": js
+            })
+            
+            # 注入浏览器指纹随机化脚本（基于账号生成确定性指纹）
+            fingerprint_js = generate_fingerprint_script(current_user)
+            driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {
+                "source": fingerprint_js
+            })
+            logger_adapter.info("已注入浏览器指纹脚本（账号专属指纹）")
         
         wait = WebDriverWait(driver, timeout)
         
         # 加载 Cookie 并直接跳转积分页
-        load_cookies(driver, current_user)
-        logger_adapter.info("正在跳转积分页...")
-        driver.get("https://app.rainyun.com/account/reward/earn")
-        time.sleep(3)
+        # 慢代理或断连会导致 driver.get() 抛 WebDriverException（ERR_PROXY_CONNECTION_FAILED 等），
+        # 需要捕获并标记为代理失败，让重试机制换新代理而非复用旧代理。
+        proxy_failed = False
+        try:
+            load_cookies(driver, current_user)
+            logger_adapter.info("正在跳转积分页...")
+            safe_get(driver, "https://app.rainyun.com/account/reward/earn")
+            time.sleep(3)
+        except WebDriverException as e:
+            error_msg = str(e)
+            if any(kw in error_msg for kw in ("ERR_PROXY", "ERR_INTERNET_DISCONNECTED", "ERR_NAME_NOT_RESOLVED", "ERR_TIMED_OUT", "ERR_CONNECTION", "Timed out receiving message from renderer")):
+                # 直连场景下页面加载超时通常是网络波动或服务端响应慢，不是代理问题，不应判为 proxy_failed
+                diagnose_page_load_failure(driver, proxy)
+                is_proxy_issue = proxy is not None
+                failure_label = "代理连接失败" if is_proxy_issue else "页面连接超时"
+                logger_adapter.error(f"{failure_label}，页面无法加载: {error_msg[:200]}")
+                screenshot_path = save_screenshot(driver, current_user, status="failure")
+                return {
+                    'status': False, 'msg': f'{failure_label}，页面无法加载', 'points': 0,
+                    'username': f"{current_user[:3]}***{current_user[-3:] if len(current_user) > 6 else current_user}",
+                    'retries': retry_stats['count'], 'screenshot': screenshot_path,
+                    'proxy': proxy, 'proxy_failed': is_proxy_issue
+                }
+            raise
         
         # 检查是否需要密码登录
         if "/auth/login" in driver.current_url:
+            # 慢代理下页面可能加载不完整就被重定向到 /auth/login，
+            # 需要确认登录表单是否真正渲染——如果页面源码过短说明页面没加载完，是代理问题。
+            page_src = driver.page_source or ""
+            if len(page_src) < 500:
+                logger_adapter.error(f"页面加载不完整（源码仅 {len(page_src)} 字符），疑似代理过慢")
+                screenshot_path = save_screenshot(driver, current_user, status="failure")
+                return {
+                    'status': False, 'msg': '代理过慢导致页面加载不完整', 'points': 0,
+                    'username': f"{current_user[:3]}***{current_user[-3:] if len(current_user) > 6 else current_user}",
+                    'retries': retry_stats['count'], 'screenshot': screenshot_path,
+                    'proxy': proxy, 'proxy_failed': True
+                }
             logger_adapter.info("Cookie 已失效，使用账号密码登录")
             
             try:
                 username = wait.until(EC.visibility_of_element_located((By.NAME, 'login-field')))
                 password = wait.until(EC.visibility_of_element_located((By.NAME, 'login-password')))
-                login_button = wait.until(EC.visibility_of_element_located((By.XPATH,
-                    '//*[@id="app"]/div[1]/div[1]/div/div[2]/fade/div/div/span/form/button')))
                 username.send_keys(current_user)
                 password.send_keys(current_pwd)
+                # 填充账号密码可能触发 Vue 重渲染，按钮在填完后重新获取，避免引用失效
+                login_button = wait.until(EC.element_to_be_clickable((By.XPATH,
+                    '//*[@id="app"]/div[1]/div[1]/div/div[2]/fade/div/div/span/form/button')))
                 login_button.click()
             except TimeoutException:
-                logger_adapter.error("页面加载超时")
+                # 登录表单元素超时未找到：通常是代理太慢导致 JS bundle 没下载完，页面没渲染
+                logger_adapter.error("登录表单加载超时，疑似代理过慢导致页面未渲染完成")
                 screenshot_path = save_screenshot(driver, current_user, status="failure")
                 return {
-                    'status': False, 'msg': '页面加载超时', 'points': 0,
+                    'status': False, 'msg': '代理过慢导致登录表单加载超时', 'points': 0,
                     'username': f"{current_user[:3]}***{current_user[-3:] if len(current_user) > 6 else current_user}",
-                    'retries': retry_stats['count'], 'screenshot': screenshot_path
+                    'retries': retry_stats['count'], 'screenshot': screenshot_path,
+                    'proxy': proxy, 'proxy_failed': True
                 }
             
-            # 处理登录验证码
-            try:
-                login_captcha = wait.until(EC.visibility_of_element_located((By.ID, 'tcaptcha_iframe_dy')))
-                logger_adapter.warning("触发验证码！")
-                driver.switch_to.frame("tcaptcha_iframe_dy")
-                captcha_provider = CaptchaFactory.create_provider("tencent")
-                captcha_provider.solve(driver, timeout, retry_stats, logger_adapter)
-            except TimeoutException:
+            # 处理登录验证码：同时检测验证码 iframe、URL 跳转和 toast 错误提示
+            # 密码错误时 API 快速返回 400 → 页面弹出 Vue-Toastification toast（仅存在约5秒）
+            # 必须在验证码等待期间同时轮询 toast，否则等验证码超时后 toast 早已消失
+            # toast xpath: /html/body/div[4]/div[2]/div/div/div[1]/div/div/div/div/small
+            TOAST_ERROR_XPATH = '/html/body/div[4]/div[2]/div/div/div[1]/div/div/div/div/small'
+            _login_error_keywords = ("密码错误", "账号不存在", "用户名或密码", "登录失败",
+                                     "账户或密码", "账号或密码", "验证失败")
+            _captcha_deadline = time.time() + 30
+            captcha_handled = False
+            while time.time() < _captcha_deadline:
+                # 检测 URL 跳转（登录成功，无需验证码）
+                if "/dashboard" in driver.current_url or "/account" in driver.current_url:
+                    break
+                # 检测 toast 错误提示（密码错误时快速出现，5秒后消失）
+                try:
+                    toast_elems = driver.find_elements(By.XPATH, TOAST_ERROR_XPATH)
+                    for el in toast_elems:
+                        toast_text = el.text or ""
+                        if any(kw in toast_text for kw in _login_error_keywords):
+                            fail_reason = f"账号或密码错误（{toast_text}），请检查环境变量/GitHub Secrets 中的 RAINYUN_USERNAME / RAINYUN_PASSWORD"
+                            logger_adapter.error(f"登录失败: {fail_reason}")
+                            screenshot_path = save_screenshot(driver, current_user, status="failure")
+                            return {
+                                'status': False, 'msg': fail_reason, 'points': 0,
+                                'username': f"{current_user[:3]}***{current_user[-3:] if len(current_user) > 6 else current_user}",
+                                'retries': retry_stats['count'], 'screenshot': screenshot_path,
+                                'proxy': proxy, 'proxy_failed': False
+                            }
+                except Exception:
+                    pass
+                # 检测验证码 iframe
+                try:
+                    captcha_elems = driver.find_elements(By.ID, 'tcaptcha_iframe_dy')
+                    if captcha_elems and captcha_elems[0].is_displayed():
+                        logger_adapter.warning("触发验证码！")
+                        driver.switch_to.frame("tcaptcha_iframe_dy")
+                        captcha_provider = CaptchaFactory.create_provider("tencent")
+                        captcha_provider.solve(driver, timeout, retry_stats, logger_adapter)
+                        captcha_handled = True
+                        break
+                except Exception:
+                    pass
+                time.sleep(0.5)
+
+            if not captcha_handled:
                 logger_adapter.info("未触发验证码")
-            
-            time.sleep(5)
+
             driver.switch_to.default_content()
             dismiss_modal_confirm(driver, timeout)
-            
-            # 验证登录结果
-            if "/dashboard" in driver.current_url or "/account" in driver.current_url:
-                logger_adapter.info("登录成功！")
-                save_cookies(driver, current_user)
-                # 跳转到积分页
-                driver.get("https://app.rainyun.com/account/reward/earn")
-                time.sleep(2)
-            else:
-                logger_adapter.error(f"登录失败，当前页面: {driver.current_url}")
+
+            # 等待登录结果：轮询同时检测 URL 跳转（成功）和 toast 错误提示（密码错误）
+            # 验证码处理完成后，登录请求可能仍在进行中，继续轮询30秒
+            def _check_login_result(d):
+                """返回 'success' / ('error', msg) / None（继续等待）"""
+                if "/dashboard" in d.current_url or "/account" in d.current_url:
+                    return "success"
+                try:
+                    toast_elems = d.find_elements(By.XPATH, TOAST_ERROR_XPATH)
+                    for el in toast_elems:
+                        toast_text = el.text or ""
+                        if any(kw in toast_text for kw in _login_error_keywords):
+                            return ("error", toast_text)
+                except Exception:
+                    pass
+                return None
+
+            try:
+                login_outcome = WebDriverWait(driver, 30).until(_check_login_result)
+                if login_outcome == "success":
+                    logger_adapter.info("登录成功！")
+                    save_cookies(driver, current_user)
+                    safe_get(driver, "https://app.rainyun.com/account/reward/earn")
+                    time.sleep(2)
+                else:
+                    # 页面显示了 toast 错误提示 → 账号密码错误，非代理问题
+                    toast_msg = login_outcome[1] if isinstance(login_outcome, tuple) else ""
+                    fail_reason = f"账号或密码错误（{toast_msg}），请检查环境变量/GitHub Secrets 中的 RAINYUN_USERNAME / RAINYUN_PASSWORD"
+                    logger_adapter.error(f"登录失败: {fail_reason}")
+                    screenshot_path = save_screenshot(driver, current_user, status="failure")
+                    return {
+                        'status': False, 'msg': fail_reason, 'points': 0,
+                        'username': f"{current_user[:3]}***{current_user[-3:] if len(current_user) > 6 else current_user}",
+                        'retries': retry_stats['count'], 'screenshot': screenshot_path,
+                        'proxy': proxy, 'proxy_failed': False
+                    }
+            except TimeoutException:
+                # 30秒内既没有跳转也没有 toast 错误 → 登录请求未完成 → 代理过慢
+                if "/auth/login" in driver.current_url:
+                    if current_user in ("username", "") or current_pwd in ("password", ""):
+                        fail_reason = "未配置雨云账号密码（请检查环境变量/GitHub Secrets: RAINYUN_USERNAME / RAINYUN_PASSWORD）"
+                        is_proxy_fail = False
+                    elif proxy:
+                        fail_reason = "代理过慢导致登录超时（30秒内无跳转且无错误提示），已标记代理失败将换新代理重试"
+                        is_proxy_fail = True
+                    else:
+                        fail_reason = "登录超时（30秒内无跳转且无错误提示），请检查网络或账号密码"
+                        is_proxy_fail = False
+                else:
+                    fail_reason = f"登录后跳转异常（当前页面: {driver.current_url}）"
+                    is_proxy_fail = False
+                logger_adapter.error(f"登录失败: {fail_reason}")
                 screenshot_path = save_screenshot(driver, current_user, status="failure")
                 return {
-                    'status': False, 'msg': '登录失败', 'points': 0,
+                    'status': False, 'msg': fail_reason, 'points': 0,
                     'username': f"{current_user[:3]}***{current_user[-3:] if len(current_user) > 6 else current_user}",
-                    'retries': retry_stats['count'], 'screenshot': screenshot_path
+                    'retries': retry_stats['count'], 'screenshot': screenshot_path,
+                    'proxy': proxy, 'proxy_failed': is_proxy_fail
                 }
         else:
             logger_adapter.info("Cookie 有效，免密登录成功！🎉")
         
         # 确保在积分页
         if "/account/reward/earn" not in driver.current_url:
-            driver.get("https://app.rainyun.com/account/reward/earn")
+            safe_get(driver, "https://app.rainyun.com/account/reward/earn")
 
         driver.implicitly_wait(5)
         time.sleep(1)
         dismiss_modal_confirm(driver, timeout)
         dismiss_modal_confirm(driver, timeout)
         
-        earn = driver.find_element(By.XPATH,
-                                   '//*[@id="app"]/div[1]/div[3]/div[2]/div/div/div[2]/div[2]/div/div/div/div[1]/div/div[1]/div/div[1]/div/span[2]/a')
-        btn_text = earn.text.strip()
-        logger_adapter.info(f"签到按钮文字: [{btn_text}]")
-        
-        # 只有"领取奖励"才需要点击，其他情况视为已完成
-        if btn_text == "领取奖励":
-            logger_adapter.info("点击领取奖励")
-            earn.click()
-            state = wait_captcha_or_modal(driver, timeout)
-            if state == "captcha":
-                logger_adapter.info("处理验证码")
+        # 2026-11 雨云改版：每日签到从“领取奖励”<a> 变成独立按钮
+        # button.daily-check-in-task（文字“去签到/已完成”），点击后弹窗内再点
+        # “500 积分”才触发验证码。旧结构保留兼容，避免页面灰度期间漏签。
+        NEW_TASK_CSS = "button.daily-check-in-task"
+        # 按钮内主文案 span（XPath 的 /span[1]）：只有“去签到/每日签到 已完成”，
+        # 不含副文案与换行；前端结构变化取不到时回退整个按钮，避免漏签
+        NEW_TASK_TITLE_CSS = NEW_TASK_CSS + " > span:nth-of-type(1)"
+        OLD_TASK_XPATH = ('//*[@id="app"]/div[1]/div[3]/div[2]/div/div/div[2]/div[2]/div'
+                          '/div/div/div/div[1]/div//div/div[1]/div'
+                          '[span[1][normalize-space(text())="每日签到"]]/span[2]')
+
+        def locate_checkin_task():
+            for by, selector, is_new in ((By.CSS_SELECTOR, NEW_TASK_TITLE_CSS, True),
+                                         (By.CSS_SELECTOR, NEW_TASK_CSS, True),
+                                         (By.XPATH, OLD_TASK_XPATH, False)):
                 try:
-                    captcha_iframe = wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, "iframe[id^='tcaptcha_iframe']")))
-                    driver.switch_to.frame(captcha_iframe)
-                    captcha_provider = CaptchaFactory.create_provider("tencent")
-                    captcha_provider.solve(driver, timeout, retry_stats, logger_adapter)
-                finally:
-                    driver.switch_to.default_content()
-                driver.implicitly_wait(5)
+                    return WebDriverWait(driver, 8).until(
+                        EC.presence_of_element_located((by, selector))), is_new
+                except TimeoutException:
+                    continue
+            return None, False
+
+        # eager 策略下 safe_get 返回较早，任务列表靠 XHR 填充可能滞后；
+        # 等不到就刷新积分页再试一次，仍没有才判失败
+        earn, is_new_ui = locate_checkin_task()
+        if earn is None:
+            logger_adapter.warning("未找到签到按钮，刷新积分页重试...")
+            safe_get(driver, "https://app.rainyun.com/account/reward/earn")
+            dismiss_modal_confirm(driver, timeout)
+            earn, is_new_ui = locate_checkin_task()
+        if earn is None:
+            raise TimeoutException("未找到签到入口：新版按钮与旧版领取奖励均不存在")
+
+        btn_text = earn.text.strip()
+        logger_adapter.debug(f"签到入口原始文字: [{escape_log_text(btn_text)}]")
+
+        # 从按钮文案提取状态词（去签到/已完成/领取奖励），剔除“每日签到”标题等固定噪音；
+        # 没匹配到（前端改文案）时回退打印原文，避免日志丢信息
+        import re
+        status_match = re.search(r"去签到|已完成|领取奖励", btn_text)
+        btn_status = status_match.group(0) if status_match else escape_log_text(btn_text)
+
+        captcha_done = False
+        cap_clicked = False
+
+        def solve_visible_captcha():
+            nonlocal captcha_done
+            captcha_iframe = wait.until(EC.visibility_of_element_located(
+                (By.CSS_SELECTOR, "iframe[id^='tcaptcha_iframe']")))
+            driver.switch_to.frame(captcha_iframe)
+            try:
+                captcha_provider = CaptchaFactory.create_provider("tencent")
+                captcha_provider.solve(driver, timeout, retry_stats, logger_adapter)
+            finally:
+                driver.switch_to.default_content()
+            driver.implicitly_wait(5)
+            captcha_done = True
+
+        # 新版“去签到”/旧版“领取奖励”才需要点击，其他情况视为已完成
+        need_checkin = ("去签到" in btn_text) if is_new_ui else (btn_text == "领取奖励")
+        if need_checkin:
+            if is_new_ui:
+                logger_adapter.info("点击每日签到，打开签到弹窗")
+                earn.click()
+                # 弹窗内有“500 积分 / 抽奖券”多个奖励，点其中一个才会拉起腾讯验证码；
+                # 选哪个由 DAILY_REWARD 决定，默认 points（500 积分）与旧行为一致
+                reward_choice = get_daily_reward_choice()
+                reward, reward_matched = pick_reward_button(driver, reward_choice, 15, logger_adapter)
+                if reward is None:
+                    raise TimeoutException("签到弹窗里没有可用的奖励按钮")
+                reward_title = ""
+                try:
+                    # 按钮首行是奖励主文案（如“500 积分”），次行起是说明文字，不进日志
+                    reward_title = reward.text.strip().splitlines()[0].strip()
+                except Exception:
+                    pass
+                logger_adapter.info(
+                    f"选择签到奖励: {reward_title}（环境变量 DAILY_REWARD={reward_choice}"
+                    f"{'' if reward_matched else '，未匹配已回退'}）"
+                )
+                reward.click()
+                captcha_state = wait_captcha_or_modal(driver, timeout)
+                if captcha_state == "captcha":
+                    logger_adapter.info("处理验证码")
+                    solve_visible_captcha()
+                elif captcha_state == "cap":
+                    cap_clicked = True
+                    logger_adapter.info("已触发 Cap 人机验证，等待页面完成校验")
             else:
-                logger_adapter.info("未触发验证码")
+                logger_adapter.info("点击领取奖励")
+                # 优先点击 span 内的 <a> 链接，无 <a> 时点击 span 本身
+                links = earn.find_elements(By.XPATH, "./a")
+                if links:
+                    links[0].click()
+                else:
+                    earn.click()
+                state = wait_captcha_or_modal(driver, timeout)
+                if state == "captcha":
+                    logger_adapter.info("处理验证码")
+                    solve_visible_captcha()
+                elif state == "cap":
+                    cap_clicked = True
+                    logger_adapter.info("已触发 Cap 人机验证，等待页面完成校验")
+                else:
+                    logger_adapter.info("未触发验证码")
+
+            # 轮询签到结果：验证码 iframe 可能因网络慢迟到（旧版 t_verify 加载框同理），
+            # wait_captcha_or_modal 的 8 秒窗口可能错过，这里持续检测真实验证码弹窗。
+            poll_deadline = time.time() + 90
+            while time.time() < poll_deadline:
+                time.sleep(3)
+                if is_new_ui:
+                    try:
+                        status_text = driver.find_element(
+                            By.CSS_SELECTOR, ".daily-check-in__status").text.strip()
+                    except Exception:
+                        status_text = ""
+                    if "已领取" in status_text:
+                        logger_adapter.info(f"签到确认成功（{escape_log_text(status_text)}）")
+                        break
+                    try:
+                        new_text = driver.find_element(By.CSS_SELECTOR, NEW_TASK_CSS).text.strip()
+                    except Exception:
+                        new_text = ""
+                    if "已完成" in new_text:
+                        logger_adapter.info("按钮已变为“已完成”，签到确认成功")
+                        break
+                else:
+                    try:
+                        btn_text = " ".join(driver.find_element(By.XPATH, OLD_TASK_XPATH).text.split())
+                    except Exception:
+                        btn_text = ""
+                    if btn_text == "已完成":
+                        logger_adapter.info("按钮已变为“已完成”，签到确认成功")
+                        break
+                    if btn_text != "领取奖励":
+                        logger_adapter.info(f"按钮状态: [{escape_log_text(btn_text)}]，视为签到已完成")
+                        break
+
+                if not captcha_done:
+                    # Cap 人机验证：点「点击验证」后由页面自己的 widget 完成 PoW
+                    if not cap_clicked and click_cap_verify(driver, logger_adapter):
+                        cap_clicked = True
+                        continue
+                    # 只处理可见且有尺寸的 iframe，避免点到隐藏的残留验证码
+                    iframes = driver.find_elements(By.CSS_SELECTOR, "iframe[id^='tcaptcha_iframe']")
+                    for fr in iframes:
+                        try:
+                            if fr.is_displayed() and fr.size.get("width", 0) > 0:
+                                logger_adapter.info("检测到迟到的验证码弹窗，处理中...")
+                                solve_visible_captcha()
+                                break
+                        except Exception:
+                            continue
+                logger_adapter.warning("等待签到完成中...")
+            else:
+                if not captcha_done:
+                    # 既没处理验证码也没确认“已领取/已完成”，奖励必然未领取，抛错走重试
+                    raise TimeoutException("轮询 90 秒未确认签到完成（验证码未触发且未见已领取）")
+                logger_adapter.warning("轮询等待签到完成超时（90秒），验证码已通过，继续后续流程")
         else:
-            logger_adapter.info(f"今日已签到（按钮显示: {btn_text}）")
+            # 命中 已完成/已领取 才按已签到跳过；文案未识别说明前端变版、状态未知——
+            # 宁可失败重试并推送失败通知（吵闹但不会无声漏签），也不赌“它应该已签”。
+            # 雨云改版时：更新 re.search 的状态词正则和这里的关键词即可
+            if any(k in btn_text for k in ("已完成", "已领取")):
+                logger_adapter.info(f"今日已签到（按钮状态: {btn_status}）")
+            else:
+                raise TimeoutException(
+                    f"签到按钮文案无法识别: [{escape_log_text(btn_text)}]，无法判断是否已签到"
+                )
 
         
-        points_raw = driver.find_element(By.XPATH,
-                                         '//*[@id="app"]/div[1]/div[3]/div[2]/div/div/div[2]/div[1]/div[1]/div/p/div/h3').get_attribute(
-            "textContent")
+        # 积分节点路径也可能随改版调整，读不到不影响签到结果判定
         import re
-        current_points = int(''.join(re.findall(r'\d+', points_raw)))
+        try:
+            points_raw = driver.find_element(By.XPATH,
+                                             '//*[@id="app"]/div[1]/div[3]/div[2]/div/div/div[2]/div[1]/div[1]/div/p/div/h3').get_attribute(
+                "textContent")
+            current_points = int(''.join(re.findall(r'\d+', points_raw)))
+        except Exception:
+            current_points = 0
+            logger_adapter.warning("未能读取当前积分（页面结构可能调整），不影响签到结果判定")
         if not os.getenv('CI'):
             logger_adapter.info(f"当前剩余积分: {current_points} | 约为 {current_points / 2000:.2f} 元")
         logger_adapter.info("签到任务执行成功！")
@@ -3363,10 +3386,20 @@ def run_checkin(account_user=None, account_pwd=None):
             'points': current_points,
             'username': f"{current_user[:3]}***{current_user[-3:] if len(current_user) > 6 else current_user}",
             'retries': retry_stats['count'],
-            'screenshot': screenshot_path
+            'screenshot': screenshot_path,
+            'proxy': proxy
         }
             
     except Exception as e:
+        error_msg = str(e)
+        # 判断异常是否由代理引起（ERR_PROXY_CONNECTION_FAILED、renderer 超时等）
+        is_proxy_error = any(kw in error_msg for kw in (
+            "ERR_PROXY", "ERR_INTERNET_DISCONNECTED", "ERR_NAME_NOT_RESOLVED",
+            "ERR_TIMED_OUT", "ERR_CONNECTION", "Timed out receiving message from renderer"
+        ))
+        # 代理环境下，元素找不到通常是代理过慢导致页面 JS 未完整渲染
+        if proxy and not is_proxy_error and "no such element" in error_msg.lower():
+            is_proxy_error = True
         logger_adapter.error(f"签到任务执行失败: {e}")
         import traceback
         logger_adapter.error(f"详细错误信息: {traceback.format_exc()}")
@@ -3380,7 +3413,9 @@ def run_checkin(account_user=None, account_pwd=None):
             'points': 0,
             'username': f"{current_user[:3]}***{current_user[-3:] if len(current_user) > 6 else current_user}",
             'retries': retry_stats['count'],
-            'screenshot': screenshot_path
+            'screenshot': screenshot_path,
+            'proxy': proxy,
+            'proxy_failed': is_proxy_error
         }
     finally:
         # 确保在任何情况下都关闭 WebDriver
@@ -3495,7 +3530,7 @@ if __name__ == "__main__":
 
     # 初始化日志（使用新的日志轮转功能）
     logger = setup_logging()
-    ver = "2.2-docker-notify-pp"
+    ver = "3.3"
     logger.info("===================================================================")
     logger.info(f"🌧️ Rainyun-Qiandao v{ver} (Selenium)")
     logger.info("👨‍💻 Based on original project by: SerendipityR-2022")
@@ -3582,3 +3617,4 @@ if __name__ == "__main__":
             logger.info("程序执行完成")
         else:
             logger.error("程序执行失败")
+            sys.exit(1)
